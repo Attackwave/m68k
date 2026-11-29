@@ -5,13 +5,18 @@ updates:
     schedule:
       interval: "weekly"
 
+  # The fuzz targets are a workspace of their own, with their own lock file.
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
+    schedule:
+      interval: "weekly"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     ignore:
-      # This action's tag selects the Rust toolchain, it is not an action
-      # version. The msrv job pins it to the workspace rust-version on
-      # purpose; letting Dependabot "bump" it asks for a Rust release that
-      # does not exist and breaks the job.
+      # Pinned to a commit on the action's master branch, with the Rust
+      # toolchain passed as an input. The action publishes no versioned
+      # releases to follow, so this pin is updated by hand.
       - dependency-name: "dtolnay/rust-toolchain"
