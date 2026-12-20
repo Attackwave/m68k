@@ -2284,6 +2284,10 @@ pub struct Assembler {
     instr_infos: Vec<crate::analysis::InstrInfo>,
     /// Addresses `NORETURN` declared as never returning when called.
     noreturn: std::collections::HashSet<u32>,
+    /// Names defined as labels at an address (not by EQU or SET): only
+    /// these can be routine entries for the stack and flag analyses -- a
+    /// constant whose value happens to equal a code address is none.
+    address_labels: std::collections::HashSet<String>,
     /// Routines `RECURSES` declared to re-enter themselves at most this
     /// many times, by entry address.
     recursion: std::collections::HashMap<u32, u32>,
@@ -2425,6 +2429,7 @@ impl Assembler {
             dependencies: Vec::new(),
             instr_infos: Vec::new(),
             noreturn: std::collections::HashSet::new(),
+            address_labels: std::collections::HashSet::new(),
             recursion: std::collections::HashMap::new(),
             jump_table_lines: std::collections::HashSet::new(),
             conditional_stack: CondStack::default(),
@@ -3655,6 +3660,7 @@ impl Assembler {
                     let section = self.sections.current_section().map(|s| s.kind.name());
                     self.symbols
                         .define_in_section(&name, self.pc, Some(line.line_no), section)?;
+                    self.address_labels.insert(name);
                 }
             }
 
@@ -4793,7 +4799,12 @@ impl Assembler {
             self.instr_infos.iter().map(|i| i.pc).collect();
         self.symbols
             .iter()
-            .filter(|(name, e)| e.defined && !name.contains('.') && code_pcs.contains(&e.value))
+            .filter(|(name, e)| {
+                e.defined
+                    && !name.contains('.')
+                    && self.address_labels.contains(*name)
+                    && code_pcs.contains(&e.value)
+            })
             .map(|(name, e)| (name.clone(), e.value))
             .collect()
     }
