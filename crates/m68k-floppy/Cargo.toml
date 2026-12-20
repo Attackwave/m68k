@@ -9,5 +9,4 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-m68k-core = { path = "../m68k-core" }
 thiserror.workspace = true
