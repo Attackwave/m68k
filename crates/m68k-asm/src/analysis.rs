@@ -857,6 +857,20 @@ mod tests {
     }
 
     #[test]
+    fn a_constant_equal_to_a_code_address_is_no_routine() {
+        // C's value is the address of f's closing MOVEM, which nothing
+        // jumps to: it must not split f into two routines, the second
+        // entered with the stack pushed.
+        let (r, _) = analyze(
+            "C\tequ $1008\nf:\tmovem.l d0/a0,-(sp)\n.l:\tmove.b (a0)+,d0\n\tbne.s .l\n\tmovem.l (sp)+,d0/a0\n\trts\n",
+        );
+        assert!(r.iter().all(|x| x.name != "C"), "{r:?}");
+        let f = report(&r, "f");
+        assert_eq!(f.balanced, Some(true), "{f:?}");
+        assert!(f.problems.is_empty(), "{f:?}");
+    }
+
+    #[test]
     fn balanced_routine_with_movem_and_link() {
         let (r, _) = analyze(
             "f:\tlink a6,#-8\n\tmovem.l d2-d4/a2,-(sp)\n\tmove.l d0,-(sp)\n\taddq.l #4,sp\n\tmovem.l (sp)+,d2-d4/a2\n\tunlk a6\n\trts\n",
