@@ -271,6 +271,9 @@ ASM-One:
 - **`IFD`/`IFND`/`ENDC`** as spellings of `IFDEF`/`IFNDEF`/`ENDIF`.
 - **Optional macro arguments** — an argument the invocation omits
   substitutes to the empty string, so the usual `IFC '\1',''` idiom works.
+  Every comma of the call separates a position, so in `M 1,,5` the second
+  argument is empty and `5` is `\3`; `NARG` and `\#` count empty arguments.
+  `<a,b>` passes `a,b` as one argument, without the brackets; groups nest.
 - **Include-once** — a file is spliced in at most once per assembly, which
   is what the `IFND FOO_I` guards in the Amiga headers are written to
   achieve.

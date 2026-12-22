@@ -1,5 +1,7 @@
 //! Line splitting and name classification for m68k assembler source.
 
+use std::collections::HashMap;
+
 /// Byte offset of a `*` that starts a comment, if the line has one.
 ///
 /// Motorola syntax overloads `*` three ways: comment marker, multiply
@@ -74,7 +76,39 @@ fn find_star_comment(line: &str) -> Option<usize> {
 }
 
 /// Split a source line into (label, mnemonic, size, operand_texts).
+///
+/// Empty operands are dropped; [`split_line_positional`] keeps them.
 pub fn split_line(line: &str) -> (Option<String>, String, String, Vec<String>) {
+    split_line_as(line, Operands::NonEmpty)
+}
+
+/// [`split_line`] for a macro invocation: every comma separates a position,
+/// so an empty operand is kept as an empty string, and an operand written
+/// `<...>` is one operand whatever it contains (returned with its brackets,
+/// see [`macro_argument`]).
+pub fn split_line_positional(line: &str) -> (Option<String>, String, String, Vec<String>) {
+    split_line_as(line, Operands::Positional)
+}
+
+/// The text a macro argument substitutes: `<...>` only groups, so the
+/// brackets are not part of it.
+pub fn macro_argument(operand: &str) -> &str {
+    match operand.strip_prefix('<').and_then(|t| t.strip_suffix('>')) {
+        Some(inner) if Groups::find(operand).end(0) == Some(operand.len()) => inner.trim(),
+        _ => operand,
+    }
+}
+
+/// How the operand field is split.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operands {
+    /// Empty operands are dropped.
+    NonEmpty,
+    /// Empty operands are kept and `<...>` groups.
+    Positional,
+}
+
+fn split_line_as(line: &str, mode: Operands) -> (Option<String>, String, String, Vec<String>) {
     let mut line = line.to_string();
 
     // Remove inline comments (not inside quotes)
@@ -149,7 +183,7 @@ pub fn split_line(line: &str) -> (Option<String>, String, String, Vec<String>) {
                 Some(name.to_string()),
                 "equ".to_string(),
                 String::new(),
-                split_operands(value),
+                split_operands(value, mode),
             );
         }
     }
@@ -164,7 +198,7 @@ pub fn split_line(line: &str) -> (Option<String>, String, String, Vec<String>) {
             result = Some(if rest.is_empty() {
                 (label, String::new(), String::new(), vec![])
             } else {
-                let (_, m, s, o) = parse_rest(rest);
+                let (_, m, s, o) = parse_rest(rest, mode);
                 (label, m, s, o)
             });
         }
@@ -204,7 +238,7 @@ pub fn split_line(line: &str) -> (Option<String>, String, String, Vec<String>) {
             // (branch to a label called REG).
             let is_reg_directive = mnem == "reg" && rest_parts.len() == 2;
             if is_directive(&mnem) || is_reg_directive {
-                return parse_rest_with_label(rest, Some(parts[0].to_string()));
+                return parse_rest_with_label(rest, Some(parts[0].to_string()), mode);
             }
         }
     }
@@ -243,23 +277,24 @@ pub fn split_line(line: &str) -> (Option<String>, String, String, Vec<String>) {
             .unwrap_or(mnem_full)
             .to_lowercase();
         if is_mnemonic(&mnem) {
-            return parse_rest_with_label(rest, Some(parts[0].to_string()));
+            return parse_rest_with_label(rest, Some(parts[0].to_string()), mode);
         }
     }
 
-    parse_rest(line)
+    parse_rest(line, mode)
 }
 
 fn parse_rest_with_label(
     rest: &str,
     label: Option<String>,
+    mode: Operands,
 ) -> (Option<String>, String, String, Vec<String>) {
-    let (label2, mnemonic, size, operands) = parse_rest(rest);
+    let (label2, mnemonic, size, operands) = parse_rest(rest, mode);
     let label = label.or(label2);
     (label, mnemonic, size, operands)
 }
 
-fn parse_rest(rest: &str) -> (Option<String>, String, String, Vec<String>) {
+fn parse_rest(rest: &str, mode: Operands) -> (Option<String>, String, String, Vec<String>) {
     if rest.is_empty() {
         return (None, String::new(), String::new(), vec![]);
     }
@@ -280,20 +315,105 @@ fn parse_rest(rest: &str) -> (Option<String>, String, String, Vec<String>) {
     let operands = if operand_str.is_empty() {
         vec![]
     } else {
-        split_operands(operand_str)
+        split_operands(operand_str, mode)
     };
 
     (None, mnemonic, size, operands)
 }
 
-fn split_operands(text: &str) -> Vec<String> {
+/// The `<...>` groups of an operand field: the end (after the `>`) by the
+/// position of the `<`.
+///
+/// A group starts where an operand does and ends at the matching `>` outside
+/// quotes that ends an operand, so a `>` inside an expression does not close
+/// it. Groups nest (`<<a,b>,c>`). ` <x` after a word opens one too, as in a
+/// macro call passed as an argument (`<inner <a,b>,c>`), but only if the
+/// brackets then balance: otherwise it was a comparison (`<1 <2,3>`).
+struct Groups {
+    after_word: HashMap<usize, usize>,
+    operand_start: HashMap<usize, usize>,
+}
+
+impl Groups {
+    fn find(text: &str) -> Self {
+        Self {
+            after_word: match_groups(text, true),
+            operand_start: match_groups(text, false),
+        }
+    }
+
+    fn end(&self, start: usize) -> Option<usize> {
+        self.after_word
+            .get(&start)
+            .or_else(|| self.operand_start.get(&start))
+            .copied()
+    }
+}
+
+/// One pass over `text` for [`Groups`], with or without groups opening after
+/// a word.
+fn match_groups(text: &str, after_word: bool) -> HashMap<usize, usize> {
+    let mut ends = HashMap::new();
+    if !text.contains('<') {
+        return ends;
+    }
+    let mut open = Vec::new();
+    let mut quote = None;
+    let mut at_operand_start = true;
+    let mut after_space = false;
+    for (i, ch) in text.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            after_space = false;
+            continue;
+        }
+        let rest = &text[i + ch.len_utf8()..];
+        let opens = ch == '<'
+            && (at_operand_start
+                || (after_word
+                    && after_space
+                    && rest.starts_with(|c: char| {
+                        !c.is_whitespace() && !matches!(c, '<' | '=' | '>')
+                    })));
+        after_space = ch.is_whitespace();
+        if !after_space {
+            at_operand_start = opens || ch == ',';
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if opens {
+            open.push(i);
+        } else if ch == '>' {
+            let rest = rest.trim_start();
+            if (rest.is_empty()
+                || rest.starts_with(',')
+                || (open.len() > 1 && rest.starts_with('>')))
+                && let Some(start) = open.pop()
+            {
+                ends.insert(start, i + 1);
+            }
+        }
+    }
+    ends
+}
+
+fn split_operands(text: &str, mode: Operands) -> Vec<String> {
     let mut operands = Vec::new();
     let mut depth = 0;
     let mut current = String::new();
     let mut in_quote = false;
     let mut quote_char = ' ';
 
-    for ch in text.chars() {
+    let groups = (mode == Operands::Positional).then(|| Groups::find(text));
+    // End of a `<...>` group already copied to `current`.
+    let mut group_end = 0;
+
+    for (i, ch) in text.char_indices() {
+        if i < group_end {
+            continue;
+        }
         if in_quote {
             current.push(ch);
             if ch == quote_char {
@@ -301,7 +421,14 @@ fn split_operands(text: &str) -> Vec<String> {
             }
             continue;
         }
-        if ch == '"' || ch == '\'' {
+        if ch == '<'
+            && depth == 0
+            && current.trim().is_empty()
+            && let Some(end) = groups.as_ref().and_then(|g| g.end(i))
+        {
+            group_end = end;
+            current.push_str(&text[i..group_end]);
+        } else if ch == '"' || ch == '\'' {
             in_quote = true;
             quote_char = ch;
             current.push(ch);
@@ -313,7 +440,7 @@ fn split_operands(text: &str) -> Vec<String> {
             current.push(ch);
         } else if ch == ',' && depth == 0 {
             let val = current.trim().to_string();
-            if !val.is_empty() {
+            if !val.is_empty() || mode == Operands::Positional {
                 operands.push(val);
             }
             current.clear();
@@ -323,7 +450,7 @@ fn split_operands(text: &str) -> Vec<String> {
     }
 
     let val = current.trim().to_string();
-    if !val.is_empty() {
+    if !val.is_empty() || mode == Operands::Positional {
         operands.push(val);
     }
 
