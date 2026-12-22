@@ -4,7 +4,7 @@ use tower_lsp::lsp_types::{FormattingOptions, Position, Range, TextEdit};
 
 use crate::analysis::directives_docs::lookup_directive;
 use crate::document::Document;
-use m68k_core::tokens::{is_mnemonic, split_line};
+use m68k_core::tokens::{is_mnemonic, split_line_positional};
 
 /// Configuration options for m68k assembly formatting.
 #[derive(Debug, Clone)]
@@ -94,7 +94,7 @@ pub fn format_source(source: &str, config: &AsmFormatConfig) -> String {
         // Extract comment from end of line if present
         let (code_part, comment_part) = extract_line_comment(line);
 
-        let (mut label, mut mnemonic, size, operands) = split_line(code_part);
+        let (mut label, mut mnemonic, size, operands) = split_line_positional(code_part);
 
         if mnemonic.is_empty()
             && let Some(ref lbl) = label
@@ -254,5 +254,19 @@ mod tests {
         assert!(formatted.contains("    rts"));
         assert!(formatted.starts_with("START:\n"), "{formatted}");
         assert!(formatted.ends_with("rts\n") && !formatted.ends_with("\n\n"));
+    }
+
+    /// Dropping an empty macro argument would move the later ones up.
+    #[test]
+    fn format_keeps_empty_macro_arguments() {
+        let config = AsmFormatConfig::default();
+        let formatted = format_source(" T4 ,,5\n T4 <a,b>,,c ; note\n T4 1,\n", &config);
+        let operands: Vec<&str> = formatted
+            .lines()
+            .map(|l| l.split(';').next().unwrap().trim())
+            .map(|l| l.split_once(' ').unwrap().1.trim())
+            .collect();
+        assert_eq!(operands, [", , 5", "<a,b>, , c", "1,"], "{formatted}");
+        assert_eq!(format_source(&formatted, &config), formatted);
     }
 }

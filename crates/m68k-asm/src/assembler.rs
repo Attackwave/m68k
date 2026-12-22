@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use m68k_core::errors::{AsmError, Diagnostic, ErrorCollector};
 use m68k_core::operands::{MemoryIndirectOperand, Operand};
-use m68k_core::tokens::{is_local_label, split_line};
+use m68k_core::tokens::{is_local_label, macro_argument, split_line, split_line_positional};
 
 use crate::directives::{
     SectionManager, handle_align_pass1, handle_align_pass2, handle_equ, handle_even_pass1,
@@ -2046,6 +2046,25 @@ fn is_directive_name(name: &str) -> bool {
     )
 }
 
+/// An error if an operand follows an empty one (`DC.W 1,,2`): the parsed
+/// operands no longer show the gap, and the later ones would silently move
+/// up. Empty operands at the end move nothing; the result tells whether
+/// there are any.
+fn reject_empty_operand(line: &ParsedLine) -> Result<bool, AsmError> {
+    let operands = split_line_positional(&line.raw).3;
+    let used = operands
+        .iter()
+        .rposition(|o| !o.is_empty())
+        .map_or(0, |last| last + 1);
+    match operands[..used].iter().position(String::is_empty) {
+        Some(idx) => Err(AsmError::with_line(
+            format!("operand {} is empty", idx + 1),
+            line.line_no,
+        )),
+        None => Ok(used < operands.len()),
+    }
+}
+
 /// Build directive arguments from parsed components.
 fn build_directive_args(
     _label: &Option<String>,
@@ -3163,7 +3182,15 @@ impl Assembler {
                 self.macro_unique_counter += 1;
                 let unique_id = self.macro_unique_counter;
 
-                // Build substitution map: \1..\9 from operands1 + \@
+                // The arguments by position: an empty one holds its place,
+                // so `m ,,5` sets \3 and not \1.
+                let arguments: Vec<String> = split_line_positional(raw)
+                    .3
+                    .iter()
+                    .map(|a| macro_argument(a).to_string())
+                    .collect();
+
+                // Build substitution map: \1..\9 from the arguments + \@
                 //
                 // All nine slots are always substituted, with the empty
                 // string for arguments the invocation didn't supply. That
@@ -3178,13 +3205,13 @@ impl Assembler {
                 // "invalid SET expression: unexpected character '\'".
                 let mut subs: Vec<(String, String)> = Vec::new();
                 for idx in 0..9 {
-                    let actual = operands1.get(idx).cloned().unwrap_or_default();
+                    let actual = arguments.get(idx).cloned().unwrap_or_default();
                     subs.push((format!("\\{}", idx + 1), actual));
                 }
                 // Named params: \paramname — same rule, an unsupplied
                 // one substitutes to empty rather than staying literal.
                 for (idx, pname) in def.params.iter().enumerate() {
-                    let actual = operands1.get(idx).cloned().unwrap_or_default();
+                    let actual = arguments.get(idx).cloned().unwrap_or_default();
                     subs.push((format!("\\{}", pname), actual));
                 }
                 // \@ → unique label fragment, with a leading underscore so
@@ -3198,7 +3225,7 @@ impl Assembler {
                 // \0 is the size the invocation was given (`m.w` -> `w`),
                 // \# its argument count (Devpac; NARG below is the same).
                 subs.push(("\\0".to_string(), size1.clone()));
-                subs.push(("\\#".to_string(), operands1.len().to_string()));
+                subs.push(("\\#".to_string(), arguments.len().to_string()));
 
                 // Label on invocation line becomes an EQU
                 if let Some(ref lbl) = lbl1 {
@@ -3212,7 +3239,7 @@ impl Assembler {
                     for (from, to) in &subs {
                         expanded = expanded.replace(from.as_str(), to.as_str());
                     }
-                    let expanded = replace_word(&expanded, "narg", &operands1.len().to_string());
+                    let expanded = replace_word(&expanded, "narg", &arguments.len().to_string());
                     let (_lbl, mne, _, _) = split_line(&expanded);
                     if mne == "mexit" || mne == "exitm" {
                         break;
@@ -4705,6 +4732,9 @@ impl Assembler {
 
             LineType::Directive { name, args } => {
                 self.encode_directive(name, args, line)?;
+                if name == "dc" {
+                    self.check_empty_operands(line)?;
+                }
             }
 
             LineType::Instruction {
@@ -4714,10 +4744,35 @@ impl Assembler {
             } => {
                 let before = self.code.len();
                 self.encode_instruction_line(mnemonic, size.as_deref(), operand_texts, line)?;
+                // What follows an instruction without operands is comment
+                // text, commas included.
+                if !matches!(
+                    mnemonic.as_str(),
+                    "nop" | "rts" | "rte" | "rtr" | "reset" | "trapv" | "illegal" | "pflusha"
+                ) {
+                    self.check_empty_operands(line)?;
+                }
                 self.record_instruction(mnemonic, size.as_deref(), operand_texts, line, before);
             }
         }
 
+        Ok(())
+    }
+
+    /// Report empty operands of a `DC` or an instruction. One at the end is
+    /// a warning where it was written as such; in a macro body it is an
+    /// argument the call left out, so `DC.B \1,\2,\3` emits just the
+    /// arguments supplied.
+    fn check_empty_operands(&mut self, line: &ParsedLine) -> Result<(), AsmError> {
+        let from_macro = self
+            .source_origin(line.line_no)
+            .is_some_and(|origin| origin.macro_name.is_some());
+        if reject_empty_operand(line)? && !from_macro {
+            self.errors.warning(
+                "nothing follows the last comma — a missing operand?",
+                Some(line.line_no),
+            );
+        }
         Ok(())
     }
 
@@ -7425,6 +7480,135 @@ MYDEF EQU 42
             .assemble_bytes(&src.replace("    LIBINIT\n", "    LIBINIT 7\n"))
             .expect("assembly should succeed");
         assert_eq!(bytes, vec![0x30, 0x3C, 0x00, 0x07]);
+    }
+
+    /// Every comma of a macro call separates a position, so an empty
+    /// argument stays where it was written instead of the later ones
+    /// moving up.
+    #[test]
+    fn macro_empty_arguments_keep_their_position() {
+        let t4 = concat!(
+            "T4 macro\n",
+            " ifc '\\1',''\n dc.w $AAAA\n else\n dc.w \\1\n endc\n",
+            " ifc '\\2',''\n dc.w $BBBB\n else\n dc.w \\2\n endc\n",
+            " dc.w \\3\n endm\n",
+        );
+        let count = "m macro\n dc.b NARG,\\#\n endm\n";
+        // One byte per position: is it empty?
+        let empty = concat!(
+            "m macro\n",
+            " ifc '\\1',''\n dc.b 1\n else\n dc.b 0\n endc\n",
+            " ifc '\\2',''\n dc.b 1\n else\n dc.b 0\n endc\n",
+            " ifc '\\3',''\n dc.b 1\n else\n dc.b 0\n endc\n",
+            " endm\n",
+        );
+        let list = "m macro\n dc.b NARG,\\1\n ifc '\\2',''\n dc.b $EE\n endc\n endm\n";
+        let cases: &[(&str, &str, &[u8])] = &[
+            (t4, " T4 ,,5\n", &[0xAA, 0xAA, 0xBB, 0xBB, 0, 5]),
+            (t4, " T4 1,,5\n", &[0, 1, 0xBB, 0xBB, 0, 5]),
+            (t4, " T4 1,2,5\n", &[0, 1, 0, 2, 0, 5]),
+            (t4, " T4 , \t , 5 ; note\n", &[0xAA, 0xAA, 0xBB, 0xBB, 0, 5]),
+            (t4, "x: T4 <>,< >,5\n", &[0xAA, 0xAA, 0xBB, 0xBB, 0, 5]),
+            (count, " m ,,5\n", &[3, 3]),
+            (count, " m 1,,\n", &[3, 3]),
+            (count, " m ,\n", &[2, 2]),
+            (count, " m\n", &[0, 0]),
+            (count, " m   ; note\n", &[0, 0]),
+            (empty, " m ,,5\n", &[1, 1, 0]),
+            (empty, " m 1,,\n", &[0, 1, 1]),
+            (empty, " m 1, ,3\n", &[0, 1, 0]),
+            (empty, " m\n", &[1, 1, 1]),
+            // Commas inside <...>, strings and parentheses do not separate.
+            (list, " m <1,2>,\n", &[2, 1, 2, 0xEE]),
+            (list, " m <1,',>'>,\n", &[2, 1, b',', b'>', 0xEE]),
+            (list, " m 'a,b',\n", &[2, b'a', b',', b'b', 0xEE]),
+            (count, " m ,(a0,d0.w),[1,2]\n", &[3, 3]),
+            // Groups nest; the inner brackets stay for the macro they
+            // are passed on to.
+            (count, " m <<1,2>,3>,4\n", &[2, 2]),
+            (count, " m <1,<2,3>>,4\n", &[2, 2]),
+            (count, " m <1, < 2,<3,4> > >\n", &[1, 1]),
+            (list, " m <1>>1,2>,\n", &[2, 0, 2, 0xEE]),
+            (
+                "i macro\n dc.b NARG,\\1,\\2\n endm\nm macro\n i \\1\n endm\n",
+                " m <<1,2>,3>\n",
+                &[2, 1, 2, 3],
+            ),
+            // A macro call passed as an argument brings its own group.
+            (
+                "i macro\n dc.b NARG,\\1,\\2\n endm\nm macro\n \\1\n dc.b \\2\n endm\n",
+                " m <i <1,2>,3>,4\n",
+                &[2, 1, 2, 3, 4],
+            ),
+            // ... but a comparison in a group opens none.
+            (count, " m <1 <2,3>,4\n", &[2, 2]),
+            (count, " m <1 < 2,3>,4\n", &[2, 2]),
+            (count, " m <1 <<2,3>,4\n", &[2, 2]),
+            // `<` that opens no group is an operator.
+            (count, " m 1<2,3>1\n", &[2, 2]),
+            // A named parameter follows the same positions.
+            ("m macro a,b\n dc.b \\b\n endm\n", " m ,5\n", &[5]),
+            // Positions survive being passed on to another macro.
+            (
+                "i macro\n dc.b NARG,\\3\n endm\nm macro\n i \\1,\\2,\\3\n endm\n",
+                " m ,,5\n",
+                &[3, 5],
+            ),
+        ];
+        for (def, call, bytes) in cases {
+            let src = format!("{def}{call}");
+            assert_eq!(assemble_source_with_cpu(&src, "68000"), *bytes, "{src}");
+        }
+    }
+
+    #[test]
+    fn empty_operands_outside_macro_calls_are_errors() {
+        for (src, line, message) in [
+            (" nop\n dc.w 1,,2\n", 2, "operand 2 is empty"),
+            (" dc.b ,1\n", 1, "operand 1 is empty"),
+            (" dc.l 1,,2,\n", 1, "operand 2 is empty"),
+            (" dc.w ,\n", 1, "at least one value"),
+            (" move.w d0,,d1\n", 1, "operand 2 is empty"),
+            ("m macro\n dc.w \\1,\\2\n endm\n m ,5\n", 4, "operand 1"),
+        ] {
+            let mut asm = Assembler::new(0);
+            assert!(asm.assemble(src).is_err(), "{src}");
+            let diags = asm.diagnostics();
+            assert_eq!(diags.len(), 1, "{src}: {diags:?}");
+            assert_eq!(diags[0].line_no, Some(line), "{src}: {diags:?}");
+            assert!(diags[0].message.contains(message), "{src}: {diags:?}");
+        }
+        // Empty operands at the end move nothing. Written out they are
+        // suspicious; from a macro they are arguments left out.
+        for (src, warnings) in [
+            (" dc.b 1,\n", 1),
+            (" move.w d0,d1,\n", 1),
+            ("m macro\n dc.b \\1,\\2\n endm\n m 1\n", 0),
+            (" rts  wait, then,\n", 0),
+        ] {
+            let mut asm = Assembler::new(0);
+            asm.assemble(src).unwrap();
+            assert_eq!(asm.diagnostics().len(), warnings, "{src}");
+        }
+        let list = "m macro\n dc.b \\1,\\2,\\3\n endm\n";
+        for (src, bytes) in [
+            (" dc.b 1,\n".to_string(), &[1][..]),
+            (format!("{list} m 1\n"), &[1]),
+            (format!("{list} m 1,2\n"), &[1, 2]),
+            (format!("{list} m 1,2,3\n"), &[1, 2, 3]),
+        ] {
+            assert_eq!(assemble_source_with_cpu(&src, "68000"), bytes, "{src}");
+        }
+        // Comment text after an instruction without operands.
+        assert_eq!(
+            assemble_source_with_cpu(" rts  wait, then,\n", "68000"),
+            [0x4E, 0x75]
+        );
+        // Not assembled, so not checked.
+        assert_eq!(
+            assemble_source_with_cpu(" if 0\n dc.w 1,,2\n endc\n nop\n", "68000"),
+            [0x4E, 0x71]
+        );
     }
 
     /// `* [text]` after a mnemonic is a comment, not an operand.

@@ -71,28 +71,28 @@ dependencies = [
 
 [[package]]
 name = "m68k-asm"
-version = "2.11.1"
+version = "2.11.2"
 dependencies = [
  "m68k-core",
 ]
 
 [[package]]
 name = "m68k-core"
-version = "2.11.1"
+version = "2.11.2"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "m68k-disasm"
-version = "2.11.1"
+version = "2.11.2"
 dependencies = [
  "m68k-core",
 ]
 
 [[package]]
 name = "m68k-floppy"
-version = "2.11.1"
+version = "2.11.2"
 dependencies = [
  "thiserror",
 ]
