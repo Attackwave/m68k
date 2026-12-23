@@ -1,6 +1,7 @@
 //! Instruction encoder dispatcher - routes mnemonic + operands to encoder functions.
 
 use m68k_core::errors::AsmError;
+use m68k_core::opcodes::{PmmuCond, pmmu_conditional};
 use m68k_core::operands::Operand;
 
 use crate::enc_bitfield::enc_bitfield;
@@ -1229,8 +1230,8 @@ pub fn encode_instruction(
         "FNOP" => Ok(enc_fnop()),
 
         // PBcc, PDBcc, PScc, PTRAPcc (68851)
-        _ if let Some((kind, cc)) = m68k_core::opcodes::pmmu_conditional(mnemonic) => {
-            use m68k_core::opcodes::PmmuCond;
+        _ if pmmu_conditional(mnemonic).is_some() => {
+            let (kind, cc) = pmmu_conditional(mnemonic).unwrap();
             let err = |what: &str| Err(AsmError::new(format!("{mnemonic} requires {what}")));
             match kind {
                 PmmuCond::Branch => match dst.or(src).and_then(branch_target_address) {

@@ -68,7 +68,7 @@ lsp.stdout.on('data', (chunk) => {
       pending.delete('hints');
     }
     if (msg.id === 3) {
-      assert.deepStrictEqual(msg.result, { min: 20, max: 20, instructions: 2, unknown: 0 });
+      assert.deepStrictEqual(msg.result, { min: 20, max: 20, instructions: 2, unknown: 0, cpu: '68000' });
       pending.delete('sum');
     }
     if (msg.id === 4) {
