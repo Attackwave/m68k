@@ -7,10 +7,13 @@ use m68k_core::amiga_lvo::Library;
 use crate::analysis::directives_docs::lookup_directive;
 use crate::analysis::op_docs::{FlagEffect, OpcodeDoc, lookup_opcode};
 use crate::document::{Document, WordKind};
+use m68k_core::cpu_gate::MinCpu;
 use m68k_core::cycles::instruction_timing;
 
 /// Format hover information for the token at the given cursor position.
-pub fn compute_hover(doc: &Document, pos: Position) -> Option<Hover> {
+/// `cpu` is the configured model, for the timing.
+pub fn compute_hover(doc: &Document, pos: Position, cpu: MinCpu) -> Option<Hover> {
+    let cpu = crate::timing_hints::cpu_at(doc, pos.line as usize, cpu);
     let word_info = doc.get_word_at_position(pos)?;
     let clean_word = word_info.word.trim();
     if clean_word.is_empty() {
@@ -42,6 +45,7 @@ pub fn compute_hover(doc: &Document, pos: Position) -> Option<Hover> {
                 Some(word_info.size.as_str())
             },
             &word_info.operands,
+            cpu,
         )?,
         WordKind::Directive => {
             let dir_name = clean_word.split('.').next().unwrap_or(clean_word);
@@ -56,6 +60,7 @@ pub fn compute_hover(doc: &Document, pos: Position) -> Option<Hover> {
                 clean_word.split('.').next().unwrap_or(clean_word),
                 None,
                 &[],
+                cpu,
             ) {
                 h
             } else if let Some(h) = format_directive_hover(clean_word) {
@@ -75,7 +80,12 @@ pub fn compute_hover(doc: &Document, pos: Position) -> Option<Hover> {
     })
 }
 
-fn format_opcode_hover(mnemonic: &str, size: Option<&str>, operands: &[String]) -> Option<String> {
+fn format_opcode_hover(
+    mnemonic: &str,
+    size: Option<&str>,
+    operands: &[String],
+    cpu: MinCpu,
+) -> Option<String> {
     let doc: OpcodeDoc = lookup_opcode(mnemonic)?;
 
     let mut md = String::new();
@@ -98,11 +108,17 @@ fn format_opcode_hover(mnemonic: &str, size: Option<&str>, operands: &[String]) 
         doc.min_cpu.name()
     ));
 
-    // Exact timing for these operands, else the table's generic value.
-    if let Some(timing) = instruction_timing(mnemonic, size.unwrap_or(""), operands) {
-        md.push_str(&format!("* **Timing (68000):** {}\n", timing.detail));
-    } else {
-        md.push_str(&format!("* **Timing (68000):** {}\n", doc.base_cycles));
+    // Timing for these operands, else the documentation's 68000 value.
+    match instruction_timing(cpu, mnemonic, size.unwrap_or(""), operands) {
+        Some(timing) => md.push_str(&format!(
+            "* **Timing ({}):** {}\n",
+            cpu.name(),
+            timing.detail
+        )),
+        None if cpu == MinCpu::Mc68000 && doc.min_cpu == MinCpu::Mc68000 => {
+            md.push_str(&format!("* **Timing (68000):** {}\n", doc.base_cycles));
+        }
+        None => {}
     }
 
     // CCR table
@@ -293,6 +309,7 @@ mod tests {
                 line: 0,
                 character: 6,
             },
+            MinCpu::Mc68000,
         )
         .expect("hover should exist");
         if let HoverContents::Markup(m) = hover.contents {
@@ -315,6 +332,7 @@ mod tests {
                 line: 0,
                 character: 15,
             },
+            MinCpu::Mc68000,
         )
         .expect("hover on a0");
         if let HoverContents::Markup(m) = hover.contents {

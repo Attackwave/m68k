@@ -526,6 +526,7 @@ pub fn handle_align_pass2(
     let words = vec![0u16; byte_count.div_ceil(2)];
 
     let instr = AssembledInstruction {
+        cpu: None,
         pc,
         words,
         line_no: Some(line_no),
@@ -559,6 +560,7 @@ pub fn handle_even_pass2(
         // a byte too many and put executable bytes in the middle of a
         // data block.
         let instr = AssembledInstruction {
+            cpu: None,
             pc,
             words: vec![0x0000],
             line_no: Some(line_no),
@@ -880,6 +882,7 @@ pub fn handle_incbin_pass2(
     let bytes = ((sliced.len() + 1) & !1) as u32;
 
     let instr = AssembledInstruction {
+        cpu: None,
         pc,
         words,
         line_no: Some(line_no),

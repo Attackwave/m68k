@@ -63,6 +63,21 @@ impl MinCpu {
         }
     }
 
+    /// The model a `--cpu` name stands for; `None` for a name not in
+    /// [`KNOWN_CPUS`].
+    pub fn from_name(name: &str) -> Option<MinCpu> {
+        [
+            MinCpu::Mc68000,
+            MinCpu::Mc68010,
+            MinCpu::Mc68020,
+            MinCpu::Mc68030,
+            MinCpu::Mc68040,
+            MinCpu::Mc68060,
+        ]
+        .into_iter()
+        .find(|cpu| cpu.name() == name)
+    }
+
     /// Human-readable CPU name, for error messages.
     pub fn name(self) -> &'static str {
         match self {
@@ -111,9 +126,12 @@ pub fn min_cpu_for_mnemonic(mnemonic: &str) -> Option<MinCpu> {
         m if crate::opcodes::fpu_short_code(m).is_some() => MinCpu::Mc68040,
         m if m.starts_with('F') && is_fpu_mnemonic(m) => MinCpu::Mc68020,
 
-        // 68030+: PMMU (68851, or on-chip from 68030).
-        "PMOVE" | "PTEST" | "PTESTR" | "PTESTW" | "PFLUSH" | "PFLUSHA" | "PLOAD" | "PVALID"
-        | "PSAVE" | "PRESTORE" => MinCpu::Mc68030,
+        // PMMU: a 68851 next to a 68020 (assumed present, like the FPU), or
+        // the 68030's own MMU, which has a subset of it.
+        "PMOVE" | "PTEST" | "PTESTR" | "PTESTW" | "PFLUSH" | "PFLUSHA" | "PFLUSHS" | "PFLUSHR"
+        | "PLOADR" | "PLOADW" | "PVALID" | "PSAVE" | "PRESTORE" => MinCpu::Mc68020,
+        m if crate::opcodes::pmmu_conditional(m).is_some() => MinCpu::Mc68020,
+        "PMOVEFD" => MinCpu::Mc68030,
 
         // 68040+: cache ops, MOVE16, on-chip-MMU-only PMMU variant.
         "CINVL" | "CINVP" | "CINVA" | "CPUSHL" | "CPUSHP" | "CPUSHA" | "MOVE16" | "PFLUSHAN" => {
@@ -121,7 +139,7 @@ pub fn min_cpu_for_mnemonic(mnemonic: &str) -> Option<MinCpu> {
         }
 
         // 68060-only.
-        "LPSTOP" => MinCpu::Mc68060,
+        "LPSTOP" | "HALT" | "PULSE" | "PLPAR" | "PLPAW" => MinCpu::Mc68060,
 
         _ => return None,
     })
@@ -187,6 +205,62 @@ pub fn movec_min_level(cr: u16) -> Option<u8> {
         0x008 | 0x808 => 5,                 // BUSCR PCR
         _ => return None,
     })
+}
+
+/// Whether an encoded instruction, valid on an earlier CPU, does not exist
+/// on `cpu` any more and has no emulation in Motorola's support packages
+/// either (which cover `MOVEP`, `CAS2`, `CHK2`, 64-bit `MUL`/`DIV` and the
+/// FPU's transcendental functions).
+pub fn dropped_by(words: &[u16], cpu: &str) -> bool {
+    let level = cpu_level(cpu);
+    let Some(&op) = words.first() else {
+        return false;
+    };
+    match op {
+        // CALLM and RTM: 68020 only.
+        _ if op & 0xFFC0 == 0x06C0 => level > 2,
+        // 68851 only: PBcc, PDBcc, PScc, PTRAPcc, PSAVE, PRESTORE.
+        _ if op & 0xFE00 == 0xF000 && op & 0xFFC0 != 0xF000 => level > 2,
+        // MMU instructions the 68030 shares with the 68851, and those of
+        // the latter alone.
+        _ if op & 0xFFC0 == 0xF000 => {
+            level > 3 || (level > 2 && words.get(1).is_some_and(|ext| is_68851_only(op, *ext)))
+        }
+        // PTESTR/PTESTW (An): 68040 only.
+        _ if op & 0xFFD8 == 0xF548 => level > 4,
+        0x4E7A | 0x4E7B => match words.get(1).map(|ext| ext & 0xFFF) {
+            Some(0x802) => level > 3,         // CAAR
+            Some(0x803..=0x805) => level > 4, // MSP ISP MMUSR
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether the 68030 lacks this MMU instruction of the 68851.
+fn is_68851_only(op: u16, ext: u16) -> bool {
+    match ext >> 13 {
+        // PVALID; PFLUSHS (modes 101 and 111); the fourth bit of a function
+        // code mask or immediate.
+        0b001 => {
+            ext & 0xF800 == 0x2800
+                || matches!((ext >> 10) & 7, 0b101 | 0b111)
+                || ext & 0x1100 == 0x1100
+                || ext & 0x18 == 0x18
+        }
+        0b100 => ext & 0x18 == 0x18,
+        // PMOVE: DRP, CAL, VAL, SCC, AC; PCSR, BAD, BAC.
+        0b010 => !matches!((ext >> 10) & 7, 0b000 | 0b010 | 0b011) || !control_alterable(op),
+        0b011 => (ext >> 10) & 7 != 0 || !control_alterable(op),
+        // PFLUSHR.
+        0b101 => true,
+        _ => false,
+    }
+}
+
+/// Whether the EA field is control alterable, all the 68030's MMU takes.
+fn control_alterable(op: u16) -> bool {
+    matches!((op >> 3) & 7, 2 | 5 | 6) || matches!(op & 0x3F, 0x38 | 0x39)
 }
 
 #[cfg(test)]
@@ -265,9 +339,12 @@ mod tests {
     }
 
     #[test]
-    fn mmu_requires_68030() {
-        assert!(check_mnemonic_cpu("PMOVE", "68020").is_err());
-        assert!(check_mnemonic_cpu("PMOVE", "68030").is_ok());
+    fn mmu_requires_68020() {
+        assert!(check_mnemonic_cpu("PMOVE", "68010").is_err());
+        assert!(check_mnemonic_cpu("PMOVE", "68020").is_ok());
+        assert!(check_mnemonic_cpu("PBBS", "68010").is_err());
+        assert!(check_mnemonic_cpu("PTRAPCC", "68020").is_ok());
+        assert!(check_mnemonic_cpu("PMOVEFD", "68020").is_err());
     }
 
     #[test]

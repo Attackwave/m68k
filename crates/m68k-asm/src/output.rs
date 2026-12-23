@@ -961,6 +961,7 @@ mod tests {
 
     fn make_instr(pc: u32, words: Vec<u16>) -> AssembledInstruction {
         AssembledInstruction {
+            cpu: None,
             pc,
             words,
             line_no: None,

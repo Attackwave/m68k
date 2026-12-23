@@ -213,7 +213,7 @@ pub fn lookup_opcode(mnemonic: &str) -> Option<OpcodeDoc> {
         });
     }
 
-    None
+    super::model_docs::lookup(&lower)
 }
 
 /// Description of standard 68k branch condition codes.
@@ -1197,5 +1197,28 @@ mod tests {
 
         let dbeq_doc = lookup_opcode("dbeq").expect("dbeq should exist");
         assert_eq!(dbeq_doc.mnemonic, "DBcc");
+    }
+
+    /// Every instruction of every model has an entry, so that a hover shows
+    /// its timing.
+    #[test]
+    fn all_models_are_documented() {
+        for line in [
+            "abcd sbcd nbcd tas chk stop reset rtd bkpt callm rtm pack unpk chk2 divul divsl",
+            "bftst bfchg bfclr bfset bfextu bfexts bfffo bfins move16 lpstop halt pulse",
+            "cinvl cinvp cinva cpushl cpushp cpusha plpar plpaw",
+            "pmove pmovefd pflush pflushn pflusha pflushan pflushs pflushr ploadr ploadw",
+            "ptestr ptestw pvalid psave prestore pbbs pdbcc psls ptrapwc",
+            "fmove fsmove fdmove fmovem fmovecr fabs fsabs fadd fdadd fcmp fdiv fsqrt fssqrt",
+            "fsin fsincos fetoxm1 flognp1 fsgldiv fsglmul fscale ftst fnop fsave frestore",
+            "fbne fdbeq fseq ftrapgt fint fintrz fmod frem",
+        ] {
+            for mnemonic in line.split(' ') {
+                assert!(lookup_opcode(mnemonic).is_some(), "{mnemonic}");
+            }
+        }
+        assert_eq!(lookup_opcode("fsadd").unwrap().min_cpu, MinCpu::Mc68040);
+        assert!(lookup_opcode("fsfoo").is_none());
+        assert!(lookup_opcode("mymacro").is_none());
     }
 }

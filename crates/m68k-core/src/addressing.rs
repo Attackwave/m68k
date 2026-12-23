@@ -295,6 +295,10 @@ impl OperandTrait for MemoryIndirectOperand {
             if let Some(idx) = &idx_str {
                 parts.push(idx.clone());
             }
+            // Everything suppressed addresses 0.
+            if parts.is_empty() {
+                parts.push("0".to_string());
+            }
             format!("({})", parts.join(","))
         } else if self.is_postindexed {
             let mut base_parts = Vec::new();

@@ -16,13 +16,15 @@ debug adapter ship with the extension; nothing else needs to be on `PATH`.
   reports each included file's own errors on its own lines, with the
   symbols and macros of the whole program in scope; unsaved edits count.
   Without it, every file is checked on its own.
-- **Cycle counts**: exact 68000 timing at the end of every instruction line,
-  from the official execution time tables with the effective address of
-  each operand, shown as `(12 cyc)`. Instructions that depend on runtime
-  data show their range (`(10/8 cyc)` for a branch taken/not taken,
-  `(38-70 cyc)` for MULU). Select lines to
-  see their total in the status bar. Shown when `m68k.cpu` is `68000`; on an
-  Amiga, chip RAM accesses can take longer while DMA is busy.
+- **Cycle counts**: the time of every instruction at the end of its line, for
+  the CPU in `m68k.cpu` (or a `MACHINE` line above), from the execution time
+  tables of that model's manual, shown as `(12 cyc)`. Instructions that
+  depend on runtime data show their range (`(10/8 cyc)` for a branch
+  taken/not taken, `(38-70 cyc)` for MULU). Select lines to see their total
+  in the status bar. The 68000 and 68010 figures are exact for memory
+  without wait states; on an Amiga, chip RAM accesses can take longer while
+  DMA is busy. From the 68020 on they assume that everything is cached and
+  a total is an estimate.
 - **Custom chip registers**: hover any register name (`DMACON`, `BPLCON0`,
   `COLOR17`) or `$DFFxxx` address for its access, chip, chipset and bit
   fields. The value a line writes is decoded, including copper MOVE pairs

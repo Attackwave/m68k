@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use m68k_core::cpu_gate::MinCpu;
 use m68k_core::errors::{AsmError, Diagnostic, ErrorCollector};
 use m68k_core::operands::{MemoryIndirectOperand, Operand};
 use m68k_core::tokens::{is_local_label, macro_argument, split_line, split_line_positional};
@@ -311,6 +312,9 @@ pub struct AssembledInstruction {
     /// directive must start on the very next byte rather than after a
     /// pad. Instructions leave this `None` — they are always whole words.
     pub byte_len: Option<usize>,
+    /// CPU model in force on this line (`MACHINE` can change it). Set when
+    /// the assembler emits the entry.
+    pub cpu: Option<MinCpu>,
 }
 
 impl AssembledInstruction {
@@ -377,6 +381,9 @@ pub struct BranchInfo {
     /// resolves against the right one during relaxation — by then the
     /// symbol table's scope has moved to the end of the file.
     pub local_scope: Option<String>,
+    /// CPU level in force at this branch (`MACHINE` can change it), which
+    /// decides whether a 32-bit displacement exists.
+    pub cpu_level: u8,
 }
 
 // ---------------------------------------------------------------------------
@@ -1070,14 +1077,10 @@ fn parse_parens_disp_register(
                 return None;
             }
 
-            // Check for indexed: An.Xn (dot notation)
-            if let Some(dot_pos) = reg_str.find('.') {
-                let reg_part = &reg_str[..dot_pos];
-                if let Some(Operand::AddrReg(n)) = parse_register(reg_part) {
-                    let disp = evaluate_displacement(disp_str, symbols, pc);
-                    return Some((disp, n, None));
-                }
-            } else if let Some(Operand::AddrReg(n)) = parse_register(reg_str) {
+            // A size or scale (`(16,A2.L*8)`) makes the register an index
+            // without a base: `parse_register` refuses it here, and the
+            // full-format parser takes it.
+            if let Some(Operand::AddrReg(n)) = parse_register(reg_str) {
                 let (disp_str, size) = split_displacement_size(disp_str);
                 let disp = evaluate_displacement(disp_str, symbols, pc);
                 return Some((disp, n, size));
@@ -1201,11 +1204,11 @@ fn parse_parens_disp_index_no_base(
     };
 
     let (disp_str, zpc, xn) = match parts.as_slice() {
-        // (Dn.size*scale): only a data register, since `(An)` is register
-        // indirect and an address register alone never means an index.
+        // (Xn.size*scale). An address register needs the size or scale:
+        // plain `(An)` is register indirect.
         [xn] => match parse_register(&parse_index_reg_and_scale(xn).0)? {
-            Operand::DataReg(_) => (None, false, Some(index(xn)?)),
-            _ => return None,
+            Operand::AddrReg(_) if !xn.contains(['.', '*']) => return None,
+            _ => (None, false, Some(index(xn)?)),
         },
         [z, xn] if is_zpc(z) => (None, true, Some(index(xn)?)),
         [bd, z] if is_zpc(z) => (Some(*bd), true, None),
@@ -2227,6 +2230,11 @@ pub struct Assembler {
     line_pcs: Vec<(usize, u32)>, // (line_no, pc)
     /// Root directory for resolving INCLUDE/INCBIN paths.
     pub source_root: PathBuf,
+    /// The CPU each pass starts with; `MACHINE` and `FPU` change `cpu`
+    /// from their line on.
+    start_cpu: Option<String>,
+    /// `MACHINE ANY` is in force: no CPU is meant in particular.
+    any_cpu: bool,
     /// Conditional assembly nesting.
     conditional_stack: CondStack,
     /// Errors found while expanding macros, each with the 0-based line of
@@ -2430,6 +2438,8 @@ impl Assembler {
             image_start: None,
             branches: Vec::new(),
             cpu: "68000".to_string(),
+            start_cpu: None,
+            any_cpu: false,
             max_errors: MAX_PASS2_ERRORS,
             analysis: true,
             errors: ErrorCollector::new(),
@@ -2467,7 +2477,8 @@ impl Assembler {
     /// location counter during pass 2 (ORG/SECTION can move it independently
     /// of instruction size), so the section's counter is re-synced from it
     /// after every push rather than incremented separately.
-    fn push_instruction(&mut self, instr: AssembledInstruction) {
+    fn push_instruction(&mut self, mut instr: AssembledInstruction) {
+        instr.cpu = MinCpu::from_name(&self.cpu);
         let size = instr.size_bytes() as u32;
         self.image_start.get_or_insert(instr.pc);
         self.sections.add_instruction(instr.clone());
@@ -2502,6 +2513,7 @@ impl Assembler {
     fn emit_alignment_pad(&mut self, line: &ParsedLine) {
         let pc = self.pc;
         self.push_instruction(AssembledInstruction {
+            cpu: None,
             pc,
             words: vec![0],
             line_no: Some(line.line_no),
@@ -3328,6 +3340,7 @@ impl Assembler {
             return Err(e);
         }
         let parsed = parse_source(&expanded);
+        self.start_cpu = Some(self.cpu.clone());
 
         self.jump_table_lines = jump_table_lines(&parsed);
 
@@ -3562,9 +3575,54 @@ impl Assembler {
     // Pass 1: Symbol collection and size calculation
     // -----------------------------------------------------------------------
 
+    /// Go back to the CPU the source starts with, at the start of a pass.
+    fn restart_cpu(&mut self) {
+        if let Some(cpu) = &self.start_cpu {
+            self.cpu = cpu.clone();
+        }
+        self.any_cpu = false;
+    }
+
+    /// `MACHINE`/`CPU` and `FPU`, in every pass: they hold from their line
+    /// on, so a source can switch the CPU for one routine and back.
+    ///
+    /// They let a source declare its own target, so a file saying
+    /// `machine 68020` assembles without `-c 68020` on the command line —
+    /// which is how the reference behaves, and how sources that carry their
+    /// own requirements are written.
+    fn select_cpu(&mut self, name: &str, args: &[String], line_no: usize) -> Result<(), AsmError> {
+        // `FPU <n>`: a non-zero argument enables coprocessor instructions.
+        // Those are gated on the CPU level here, so this raises the floor
+        // to a model that has an FPU rather than tracking a separate flag.
+        if name == "fpu" {
+            let enabled = match args.first() {
+                Some(arg) => evaluate_expr_str(arg, &self.symbols, self.pc).unwrap_or(1) != 0,
+                None => true,
+            };
+            if enabled && matches!(self.cpu.as_str(), "68000" | "68010" | "68020") {
+                self.cpu = "68030".to_string();
+            }
+            return Ok(());
+        }
+        if let Some(arg) = args.first() {
+            let cpu = arg.trim().trim_start_matches("mc").to_lowercase();
+            self.any_cpu = cpu == "any";
+            if self.any_cpu {
+                self.cpu = "68060".to_string();
+            } else {
+                m68k_core::cpu_gate::validate_cpu_name(&cpu).map_err(|e| {
+                    AsmError::with_line(format!("invalid MACHINE argument: {}", e), line_no)
+                })?;
+                self.cpu = cpu;
+            }
+        }
+        Ok(())
+    }
+
     /// Pass 1: Collect labels, build symbol table, estimate sizes.
     fn pass1(&mut self, lines: &[ParsedLine]) -> Result<(), AsmError> {
         self.pc = self.origin;
+        self.restart_cpu();
         self.sections.restart_pass();
         // Per-pass state, like `pc`: RS walks a struct from its base
         // every time the source is walked. Leaving it where the previous
@@ -3769,6 +3827,7 @@ impl Assembler {
                         size_hint,
                         line_no: Some(line.line_no),
                         local_scope: self.current_global_label.clone(),
+                        cpu_level: crate::ea_encode::cpu_level(&self.cpu),
                     });
                     return Ok(estimated_size + pad);
                 }
@@ -4076,36 +4135,8 @@ impl Assembler {
                 self.rs_counter = 0;
                 Ok(0)
             }
-            // MACHINE/FPU let a source declare its own target, so a file
-            // saying `machine 68020` assembles without `-c 68020` on the
-            // command line — which is how the reference behaves, and how
-            // sources that carry their own requirements are written.
-            "machine" | "cpu" => {
-                if let Some(arg) = args.first() {
-                    let name = arg.trim().trim_start_matches("mc").to_lowercase();
-                    if name == "any" {
-                        self.cpu = "68060".to_string();
-                    } else {
-                        m68k_core::cpu_gate::validate_cpu_name(&name).map_err(|e| {
-                            AsmError::with_line(format!("invalid MACHINE argument: {}", e), line_no)
-                        })?;
-                        self.cpu = name;
-                    }
-                }
-                Ok(0)
-            }
-            // `FPU <n>`: a non-zero argument enables coprocessor
-            // instructions. Those are gated on the CPU level here, so this
-            // raises the floor to a model that has an FPU rather than
-            // tracking a separate flag.
-            "fpu" => {
-                let enabled = match args.first() {
-                    Some(arg) => evaluate_expr_str(arg, &self.symbols, self.pc).unwrap_or(1) != 0,
-                    None => true,
-                };
-                if enabled && matches!(self.cpu.as_str(), "68000" | "68010" | "68020") {
-                    self.cpu = "68030".to_string();
-                }
+            "machine" | "cpu" | "fpu" => {
+                self.select_cpu(name, args, line_no)?;
                 Ok(0)
             }
             "incdir" => {
@@ -4287,7 +4318,7 @@ impl Assembler {
 
             // Check each branch (use index to avoid borrow conflicts)
             for i in 0..self.branches.len() {
-                let (mnemonic, line_no, size_hint, target_text, scope) = {
+                let (mnemonic, line_no, size_hint, target_text, scope, cpu_level) = {
                     let b = &self.branches[i];
                     (
                         b.mnemonic.clone(),
@@ -4295,6 +4326,7 @@ impl Assembler {
                         b.size_hint,
                         b.target_text.clone(),
                         b.local_scope.clone(),
+                        b.cpu_level,
                     )
                 };
                 let branch_pc = self.get_pc_for_line(line_no)?;
@@ -4314,7 +4346,9 @@ impl Assembler {
                     let new_size = if is_pc_relaxable(&mnemonic) && !label {
                         BranchSize::Long
                     } else {
-                        self.determine_branch_size(&mnemonic, branch_pc, target, size_hint, label)
+                        self.determine_branch_size(
+                            &mnemonic, branch_pc, target, size_hint, label, cpu_level,
+                        )
                     };
 
                     if new_size != self.branches[i].size_hint {
@@ -4341,6 +4375,7 @@ impl Assembler {
     fn recalculate_pcs(&mut self, lines: &[ParsedLine]) {
         self.line_pcs.clear();
         self.pc = self.origin;
+        self.restart_cpu();
         self.sections.restart_pass();
         self.rs_counter = 0;
         let mut cond_stack = CondStack::default();
@@ -4514,6 +4549,7 @@ impl Assembler {
         target: u32,
         hint: BranchSize,
         target_is_label: bool,
+        cpu_level: u8,
     ) -> BranchSize {
         // DBcc always uses word displacement. `mnemonic` here is
         // lowercase (as produced by the parser), matching is_dbcc_mnemonic.
@@ -4573,7 +4609,7 @@ impl Assembler {
             BranchSize::Short
         } else if (-32768..=32767).contains(&disp) {
             BranchSize::Word
-        } else if crate::ea_encode::cpu_level(&self.cpu) < 2 {
+        } else if cpu_level < 2 {
             // 68000 has no 32-bit branch displacement form; encode_bra/
             // encode_bsr/enc_bcc's word-form fallback will surface this
             // as an out-of-range error in pass 2 (matching the previous
@@ -4604,6 +4640,7 @@ impl Assembler {
     /// the last is returned.
     fn pass2(&mut self, lines: &[ParsedLine]) -> Result<(), AsmError> {
         self.pc = self.origin;
+        self.restart_cpu();
         self.sections.restart_pass();
         self.rs_counter = 0;
         self.code.clear();
@@ -4799,9 +4836,11 @@ impl Assembler {
             })
             .collect();
         let m = mnemonic.to_ascii_lowercase();
-        let fpu_branch = m.starts_with("fb") || m.starts_with("fdb");
-        let target = if is_branch_mnemonic(mnemonic) || fpu_branch {
-            let op = if is_dbcc_mnemonic(mnemonic) || m.starts_with("fdb") {
+        let coprocessor_decrement = m.starts_with("fdb") || m.starts_with("pdb");
+        let coprocessor_branch =
+            m.starts_with("fb") || m.starts_with("pb") || coprocessor_decrement;
+        let target = if is_branch_mnemonic(mnemonic) || coprocessor_branch {
+            let op = if is_dbcc_mnemonic(mnemonic) || coprocessor_decrement {
                 operands.get(1)
             } else {
                 operands.first()
@@ -5066,9 +5105,21 @@ impl Assembler {
                 })?
             }
         };
+        // An error would reject sources that carry code for several CPUs and
+        // choose at run time.
+        if !self.any_cpu && m68k_core::cpu_gate::dropped_by(&words, &self.cpu) {
+            self.errors.warning(
+                format!(
+                    "{mnemonic_upper} in this form does not exist on the {}",
+                    self.cpu
+                ),
+                Some(line.line_no),
+            );
+        }
         let word_count = words.len();
 
         self.push_instruction(AssembledInstruction {
+            cpu: None,
             pc,
             words,
             line_no: Some(line.line_no),
@@ -5098,7 +5149,8 @@ impl Assembler {
     ) -> Option<Result<Vec<u16>, AsmError>> {
         let n = operand_texts.len();
         let form = match mnemonic {
-            "PFLUSH" | "PTESTR" | "PTESTW" | "CAS" | "PACK" | "UNPK" | "CAS2" => true,
+            "PFLUSH" | "PFLUSHS" | "PFLUSHR" | "PVALID" | "PMOVE" | "PMOVEFD" | "PTESTR"
+            | "PTESTW" | "PLOADR" | "PLOADW" | "CAS" | "PACK" | "UNPK" | "CAS2" => true,
             "FMOVE" => n == 2 && has_kfactor_suffix(&operand_texts[1]),
             _ => false,
         };
@@ -5129,7 +5181,9 @@ impl Assembler {
             }
             match parse(text)? {
                 Operand::DataReg(n) => Ok(0b01_000 | n as u16),
-                Operand::Immediate(v) if text.starts_with('#') => crate::enc_mmu::fc_immediate(v),
+                Operand::Immediate(v) if text.starts_with('#') => {
+                    crate::enc_mmu::fc_immediate(v, cpu)
+                }
                 _ => Err(AsmError::new("function code must be #0-#7, Dn, SFC or DFC")),
             }
         };
@@ -5143,11 +5197,14 @@ impl Assembler {
                 let reg_op = parse(&operand_texts[0])?;
                 crate::enc_mmu::enc_mmu_single_reg(0xF508, &reg_op, "68040", cpu)
             }
-            "PFLUSH" => {
+            "PFLUSH" | "PFLUSHS" => {
+                let shared = mnemonic == "PFLUSHS";
                 if n != 2 && n != 3 {
-                    return Err(AsmError::new(
-                        "PFLUSH takes (An), #fc,#mask or #fc,#mask,<ea>",
-                    ));
+                    return Err(AsmError::new(if shared {
+                        "PFLUSHS takes #fc,#mask or #fc,#mask,<ea>"
+                    } else {
+                        "PFLUSH takes (An), #fc,#mask or #fc,#mask,<ea>"
+                    }));
                 }
                 let fc = fc_field(&operand_texts[0], parse)?;
                 let Operand::Immediate(mask) = parse(&operand_texts[1])? else {
@@ -5156,11 +5213,66 @@ impl Assembler {
                     ));
                 };
                 if n == 2 {
-                    crate::enc_mmu::enc_pflush_no_ea(fc, mask, cpu)
+                    crate::enc_mmu::enc_pflush_no_ea(fc, mask, shared, cpu)
                 } else {
                     let ea = parse(&operand_texts[2])?;
-                    crate::enc_mmu::enc_pflush(fc, mask, &ea, pc + 6, cpu)
+                    crate::enc_mmu::enc_pflush(fc, mask, &ea, shared, pc + 6, cpu)
                 }
+            }
+            "PFLUSHR" => {
+                if n != 1 {
+                    return Err(AsmError::new("PFLUSHR takes <ea>"));
+                }
+                crate::enc_mmu::enc_pflushr(&parse(&operand_texts[0])?, pc + 6, cpu)
+            }
+            // VAL is a register name here and nowhere else, so it is
+            // matched as text: parsed as an operand it would be a symbol.
+            "PVALID" => {
+                if n != 2 {
+                    return Err(AsmError::new("PVALID takes VAL,<ea> or An,<ea>"));
+                }
+                let an = if operand_texts[0].trim().eq_ignore_ascii_case("val") {
+                    None
+                } else {
+                    match parse(&operand_texts[0])? {
+                        Operand::AddrReg(an) => Some(an),
+                        _ => {
+                            return Err(AsmError::new("PVALID's first operand must be VAL or An"));
+                        }
+                    }
+                };
+                let ea = parse(&operand_texts[1])?;
+                crate::enc_mmu::enc_pvalid(an, &ea, pc + 6, cpu)
+            }
+            // The register names (`AC`, `VAL`, `TC`, ...) are ordinary
+            // identifiers elsewhere, so they are matched as text too.
+            "PMOVE" | "PMOVEFD" => {
+                let [src, dst] = operand_texts else {
+                    return Err(AsmError::new(format!(
+                        "{mnemonic} takes <ea>,MMUreg or MMUreg,<ea>"
+                    )));
+                };
+                let regs = (crate::enc_mmu::mmu_reg(src), crate::enc_mmu::mmu_reg(dst));
+                let (mmu, ea, to_mmu) = match regs {
+                    (None, Some(mmu)) => (mmu, src, true),
+                    (Some(mmu), None) => (mmu, dst, false),
+                    _ => {
+                        return Err(AsmError::new(format!(
+                            "{mnemonic} requires one MMU register and one EA operand"
+                        )));
+                    }
+                };
+                let ea = parse(ea)?;
+                let fd = mnemonic == "PMOVEFD";
+                crate::enc_mmu::enc_pmove(&ea, mmu, to_mmu, fd, pc + 6, cpu)
+            }
+            "PLOADR" | "PLOADW" => {
+                if n != 2 {
+                    return Err(AsmError::new(format!("{mnemonic} takes FC,<ea>")));
+                }
+                let fc = fc_field(&operand_texts[0], parse)?;
+                let ea = parse(&operand_texts[1])?;
+                crate::enc_mmu::enc_pload(fc, &ea, mnemonic == "PLOADR", pc + 6, cpu)
             }
             // The 68040 form takes only `(An)`: F548 | read << 5 | An.
             "PTESTR" | "PTESTW" if n == 1 => {
@@ -5364,6 +5476,7 @@ impl Assembler {
         };
         let word_count = words.len();
         self.push_instruction(AssembledInstruction {
+            cpu: None,
             pc,
             words,
             line_no: Some(line.line_no),
@@ -5430,6 +5543,10 @@ impl Assembler {
         }
 
         let words = match mnemonic {
+            _ if size_hint == BranchSize::Long => {
+                crate::enc_flow::enc_branch_long(mnemonic, disp, &self.cpu)
+                    .map_err(|e| AsmError::with_line(e.message, line.line_no))?
+            }
             "bra" => self.encode_bra(disp, size_hint)?,
             "bsr" => self.encode_bsr(disp, size_hint)?,
             _ => {
@@ -5446,6 +5563,7 @@ impl Assembler {
         let word_count = words.len();
 
         self.push_instruction(AssembledInstruction {
+            cpu: None,
             pc,
             words,
             line_no: Some(line.line_no),
@@ -5489,6 +5607,7 @@ impl Assembler {
         let word_count = words.len();
 
         self.push_instruction(AssembledInstruction {
+            cpu: None,
             pc,
             words,
             line_no: Some(line.line_no),
@@ -5524,7 +5643,7 @@ impl Assembler {
         // (0x00 marks the 16-bit form above), immediately followed by the
         // 32-bit displacement - no extra padding word. Verified against
         // reference output for `bra.l far`.
-        if self.cpu != "68000" {
+        if crate::ea_encode::cpu_level(&self.cpu) >= 2 {
             let op = 0x60FF;
             return Ok(vec![
                 op,
@@ -5555,7 +5674,7 @@ impl Assembler {
         }
 
         // 68020+ long displacement: same 0xFF-low-byte marker as encode_bra above.
-        if self.cpu != "68000" {
+        if crate::ea_encode::cpu_level(&self.cpu) >= 2 {
             let op = 0x61FF;
             return Ok(vec![
                 op,
@@ -5686,11 +5805,12 @@ impl Assembler {
                 }
                 Ok(())
             }
+            "machine" | "cpu" | "fpu" => self.select_cpu(name, args, line.line_no),
             "if" | "ifeq" | "ifne" | "ifgt" | "iflt" | "ifge" | "ifle" | "ifdef" | "ifndef"
             | "ifc" | "ifnc" | "else" | "endif" | "endc" | "macro" | "endm" | "rept" | "irp"
             | "irpc" | "endr" | "xref" | "xdef" | "public" | "extern" | "mexit" | "exitm"
-            | "near" | "far" | "auto" | "inline" | "einline" | "machine" | "cpu" | "fpu"
-            | "incdir" | "equr" | "reg" | "list" | "nolist" | "page" | "title" => Ok(()),
+            | "near" | "far" | "auto" | "inline" | "einline" | "incdir" | "equr" | "reg"
+            | "list" | "nolist" | "page" | "title" => Ok(()),
             // `NORETURN sym[,sym]`: a call to any of these never comes
             // back. Only the stack analysis reads it.
             "noreturn" => {
@@ -5782,6 +5902,7 @@ impl Assembler {
                         words.push((hi << 8) | lo);
                     }
                     self.push_instruction(AssembledInstruction {
+                        cpu: None,
                         pc: self.pc,
                         words,
                         line_no: Some(line.line_no),
@@ -5954,6 +6075,7 @@ impl Assembler {
 
         let start_pc = self.pc;
         self.push_instruction(AssembledInstruction {
+            cpu: None,
             pc: start_pc,
             words,
             line_no: Some(line.line_no),
@@ -6094,6 +6216,7 @@ impl Assembler {
 
         let start_pc = self.pc;
         self.push_instruction(AssembledInstruction {
+            cpu: None,
             pc: start_pc,
             words,
             line_no: Some(line.line_no),
@@ -8864,6 +8987,7 @@ n   SET 10
                 " move.l ([zpc],d1.w,4),d2\n",
                 &[0x24, 0x3B, 0x11, 0x96, 0x00, 0x04],
             ),
+            (" move.l (a1.w),d1\n", &[0x22, 0x30, 0x91, 0x90]),
             (
                 " lea ($10,za3,d0.w),a0\n",
                 &[0x41, 0xF0, 0x01, 0xA0, 0x00, 0x10],
@@ -8874,7 +8998,6 @@ n   SET 10
         }
         for (src, cpu) in [
             (" move.l (d0.w),d1\n", "68000"),
-            (" move.l (a1.w),d1\n", "68020"),
             // A data register holds one long, not a register list.
             (" fmovem.l d1,fpcr/fpsr\n", "68040"),
             (" fmove.l fpcr/fpsr,d1\n", "68040"),
@@ -9798,6 +9921,180 @@ mymexc MACRO
                 name
             );
             assert!(asm.symbols.get(name).is_some(), "{} not defined", name);
+        }
+    }
+
+    #[test]
+    fn machine_holds_from_its_line_on() {
+        // Every pass used the last CPU of the source for all of it.
+        let far = " ds.b 40000\nt: nop\n";
+        for (src, bytes) in [
+            (
+                " machine 68020\n mulu.l d0,d1\n machine 68000\n nop\n",
+                &[0x4C, 0x00, 0x10, 0x01, 0x4E, 0x71][..],
+            ),
+            (
+                " machine 68030\n pflusha\n machine 68040\n pflusha\n",
+                &[0xF0, 0x00, 0x24, 0x00, 0xF5, 0x18],
+            ),
+        ] {
+            assert_eq!(assemble_source_with_cpu(src, "68000"), bytes, "{src}");
+        }
+        let src = format!(" machine 68020\n bra t\n machine 68000\n{far}");
+        assert_eq!(
+            assemble_source_with_cpu(&src, "68000")[..6],
+            [0x60, 0xFF, 0x00, 0x00, 0x9C, 0x44]
+        );
+        for src in [
+            " machine 68000\n mulu.l d0,d1\n machine 68020\n",
+            " mulu.l d0,d1\n machine 68020\n",
+        ] {
+            let mut asm = Assembler::new(0);
+            let error = asm.assemble(src).unwrap_err();
+            assert!(error.message.contains("68020"), "{src}: {error:?}");
+        }
+    }
+
+    /// Reference bytes from GNU as (`-m68020 -m68851`, `-m68030`, `-m68060`).
+    #[test]
+    fn instructions_of_a_single_model_match_gnu_as() {
+        #[rustfmt::skip]
+        let cases: &[(&str, &str, &[u16])] = &[
+            ("68020", "t: pbbs t", &[0xF080, 0xFFFE]),
+            ("68020", "t: pbcc.l t", &[0xF0CF, 0xFFFF, 0xFFFE]),
+            ("68020", "t: pdbbs d1,t", &[0xF049, 0x0000, 0xFFFC]),
+            ("68020", "psbs d3", &[0xF043, 0x0000]),
+            ("68020", "psgs 4(a0)", &[0xF068, 0x000C, 0x0004]),
+            ("68020", "ptrapbs", &[0xF07C, 0x0000]),
+            ("68020", "ptrapbs.w #5", &[0xF07A, 0x0000, 0x0005]),
+            ("68020", "ptrapcc.l #5", &[0xF07B, 0x000F, 0x0000, 0x0005]),
+            ("68020", "psave -(a0)", &[0xF120]),
+            ("68020", "prestore (a0)+", &[0xF158]),
+            ("68020", "pflushs #1,#2", &[0xF000, 0x3451]),
+            ("68020", "pflushs #1,#2,(a0)", &[0xF010, 0x3C51]),
+            ("68020", "pflush #1,#15,(a0)", &[0xF010, 0x39F1]),
+            ("68020", "pflushr (a0)", &[0xF010, 0xA000]),
+            ("68020", "pvalid val,(a0)", &[0xF010, 0x2800]),
+            ("68020", "pvalid a3,(a0)", &[0xF010, 0x2C03]),
+            ("68020", "pmove drp,(a0)", &[0xF010, 0x4600]),
+            ("68020", "pmove cal,d1", &[0xF001, 0x5200]),
+            ("68020", "pmove a1,val", &[0xF009, 0x5400]),
+            ("68020", "pmove #5,val", &[0xF03C, 0x5400, 0x0005]),
+            ("68020", "pmove (a0),scc", &[0xF010, 0x5800]),
+            ("68020", "pmove ac,(a0)", &[0xF010, 0x5E00]),
+            ("68020", "pmove psr,(a0)", &[0xF010, 0x6200]),
+            ("68020", "pmove pcsr,(a0)", &[0xF010, 0x6600]),
+            ("68020", "pmove bad3,(a0)", &[0xF010, 0x720C]),
+            ("68020", "pmove d2,bac7", &[0xF002, 0x741C]),
+            ("68020", "pmove #5,tc", &[0xF03C, 0x4000, 0x0000, 0x0005]),
+            ("68020", "ptestr #15,(a0),#7", &[0xF010, 0x9E1F]),
+            ("68030", "pmovefd (a0),tc", &[0xF010, 0x4100]),
+            ("68030", "pmovefd (a0),tt0", &[0xF010, 0x0900]),
+            ("68030", "pmovefd (a0),crp", &[0xF010, 0x4D00]),
+            ("68060", "halt", &[0x4AC8]),
+            ("68060", "pulse", &[0x4ACC]),
+            // An address register as index, without a base.
+            ("68020", "tst.b (a2.l*8)", &[0x4A30, 0xAF90]),
+            ("68020", "tst.b (16,a2.l*8)", &[0x4A30, 0xAFA0, 0x0010]),
+            ("68020", "tst.b (16,a2.l)", &[0x4A30, 0xA9A0, 0x0010]),
+        ];
+        for (cpu, line, words) in cases {
+            let indent = if line.starts_with("t:") { "" } else { " " };
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            let got = assemble_source_with_cpu(&format!("{indent}{line}\n"), cpu);
+            assert_eq!(got, bytes, "{cpu}: {line}");
+        }
+        for (cpu, line) in [
+            ("68010", "pbbs *"),
+            ("68010", "pmove tc,(a0)"),
+            ("68020", "pmovefd (a0),tc"),
+            ("68020", "pmove tt0,(a0)"),
+            ("68020", "pmove d1,crp"),
+            ("68020", "pmove (a0),pcsr"),
+            ("68020", "pflushr d0"),
+            ("68020", "pvalid a1,-(a0)"),
+            ("68030", "pmovefd tc,(a0)"),
+            ("68030", "pmovefd (a0),mmusr"),
+            ("68030", "pmove tc,d0"),
+            ("68030", "pflush #1,#8"),
+            ("68040", "halt"),
+            ("68000", "tst.b (16,a2.l*8)"),
+        ] {
+            let mut asm = Assembler::new(0);
+            asm.set_cpu(cpu);
+            assert!(
+                asm.assemble(&format!(" {line}\n")).is_err(),
+                "{cpu}: {line}"
+            );
+        }
+        // The register names stay free for symbols.
+        assert_eq!(
+            assemble_source_with_cpu("val equ 2\nac equ 3\n dc.b val,ac\n", "68020"),
+            [2, 3]
+        );
+    }
+
+    #[test]
+    fn explicit_long_branches_take_the_32_bit_form() {
+        // A target within 16 bits reserved 6 bytes and encoded 4.
+        for (mnemonic, op) in [("bra", 0x60), ("bsr", 0x61), ("beq", 0x67), ("bhs", 0x64)] {
+            let src = format!(" {mnemonic}.l t\n nop\nt: nop\n");
+            assert_eq!(
+                assemble_source_with_cpu(&src, "68020"),
+                [op, 0xFF, 0, 0, 0, 6, 0x4E, 0x71, 0x4E, 0x71],
+                "{src}"
+            );
+            for cpu in ["68000", "68010"] {
+                let mut asm = Assembler::new(0);
+                asm.set_cpu(cpu);
+                let error = asm.assemble(&src).unwrap_err();
+                assert!(error.message.contains("requires 68020"), "{error:?}");
+            }
+        }
+        // Out of reach without a suffix: no 32-bit form on the 68010 either.
+        let mut asm = Assembler::new(0);
+        asm.set_cpu("68010");
+        let error = asm.assemble(" bra t\n ds.b 40000\nt: nop\n").unwrap_err();
+        assert!(error.message.contains("out of range"), "{error:?}");
+    }
+
+    #[test]
+    fn instructions_a_later_cpu_dropped_are_warned_about() {
+        for (src, cpu, warnings) in [
+            (" callm #1,(a0)\n", "68020", 0),
+            (" callm #1,(a0)\n", "68030", 1),
+            (" rtm d0\n", "68040", 1),
+            (" pmove tc,(a0)\n", "68030", 0),
+            (" pmove tc,(a0)\n", "68040", 1),
+            (" pflusha\n", "68040", 0),
+            (" ptestr (a0)\n", "68040", 0),
+            (" ptestr (a0)\n", "68060", 1),
+            (" movec caar,d0\n", "68030", 0),
+            (" movec caar,d0\n", "68040", 1),
+            (" movec d0,msp\n", "68040", 0),
+            (" movec d0,msp\n", "68060", 1),
+            (" movec usp,d0\n", "68060", 0),
+            (" machine any\n rtm d0\n pmove tc,(a0)\n", "68000", 0),
+        ] {
+            let mut asm = Assembler::new(0);
+            asm.set_cpu(cpu);
+            asm.assemble(src).unwrap();
+            assert_eq!(asm.diagnostics().len(), warnings, "{cpu}: {src}");
+        }
+    }
+
+    #[test]
+    fn mmu_and_control_forms_match_gnu_as() {
+        for (src, cpu, bytes) in [
+            (" movec usp,d0\n", "68010", &[0x4E, 0x7A, 0x08, 0x00][..]),
+            (" movec a1,usp\n", "68060", &[0x4E, 0x7B, 0x98, 0x00]),
+            (" ploadr #1,(a0)\n", "68030", &[0xF0, 0x10, 0x22, 0x11]),
+            (" ploadw d2,(a0)\n", "68030", &[0xF0, 0x10, 0x20, 0x0A]),
+            // A label without a colon before an MMU or FPU instruction.
+            ("lab pflusha\n", "68040", &[0xF5, 0x18]),
+            ("lab fmove.x fp0,fp1\n", "68040", &[0xF2, 0x00, 0x00, 0x80]),
+        ] {
+            assert_eq!(assemble_source_with_cpu(src, cpu), bytes, "{src}");
         }
     }
 

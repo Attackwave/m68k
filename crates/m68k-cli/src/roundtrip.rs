@@ -66,7 +66,9 @@ fn is_branch(text: &str) -> bool {
                 | "le"
         )
     });
-    bcc || stem.starts_with("db") || stem.starts_with("fb") || stem.starts_with("fdb")
+    bcc || ["db", "fb", "fdb", "pb", "pdb"]
+        .iter()
+        .any(|p| stem.starts_with(p))
 }
 
 /// `DC.B` holding exactly `bytes`.

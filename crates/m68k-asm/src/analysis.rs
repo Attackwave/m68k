@@ -249,8 +249,9 @@ fn jump_target(i: &InstrInfo) -> Option<u32> {
 fn flow(i: &InstrInfo) -> Flow {
     let fall = i.pc + i.size;
     match i.mnemonic.as_str() {
-        // FBcc/FDBcc: the FPU condition decides, so both ways are taken.
-        m if m.starts_with("fb") || m.starts_with("fdb") => {
+        // FBcc/FDBcc/PBcc/PDBcc: a coprocessor condition decides, so both
+        // ways are taken.
+        m if ["fb", "fdb", "pb", "pdb"].iter().any(|p| m.starts_with(p)) => {
             let mut next = vec![fall];
             next.extend(i.target);
             Flow::Next(next)

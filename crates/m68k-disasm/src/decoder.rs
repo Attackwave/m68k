@@ -1088,8 +1088,9 @@ fn parse_operands(
             // MULU.L/MULS.L (68020+): ext word bit 11 = signed,
             // bit 10 = 64-bit (Dh:Dl) form, bits 14-12 = Dq, bits 2-0 = Dr.
             let ext = stream.read_word()?;
-            // Reserved bits must be zero, or this is no MUL.L.
-            if ext & 0x03F8 != 0 {
+            // Reserved bits must be zero, or this is no MUL.L. (Dh is
+            // unused, not reserved, without a 64-bit result.)
+            if ext & 0x83F8 != 0 {
                 return Err("reserved bits set in the MUL.L extension word".into());
             }
             let dq = (ext >> 12) & 0x7;
@@ -1119,7 +1120,7 @@ fn parse_operands(
             // both bits clear and Dr == Dq it's a plain DIVx.L.
             let ext = stream.read_word()?;
             // Reserved bits must be zero, or this is no DIV.L.
-            if ext & 0x03F8 != 0 {
+            if ext & 0x83F8 != 0 {
                 return Err("reserved bits set in the DIV.L extension word".into());
             }
             let dq = (ext >> 12) & 0x7;
@@ -1357,7 +1358,7 @@ fn parse_operands(
             Ok((name, operands, target_addr))
         }
         ParserType::PSaveRestore => {
-            // PSAVE (0xF100) / PRESTORE (0xF140), 68030+ MMU state.
+            // PSAVE (0xF100) / PRESTORE (0xF140), 68851 state.
             // Bit 6 distinguishes the two.
             let is_restore = (op >> 6) & 1 != 0;
             let mode = ((op >> 3) & 0x7) as u8;
@@ -1469,7 +1470,10 @@ fn parse_operands(
             // Bit 15 is reserved; bits 14-12 name a register only for the
             // forms that have one (BFEXTU/BFEXTS/BFFFO/BFINS, odd sub-opcodes).
             let reg_bits = if sub % 2 == 1 { 0x8000 } else { 0xF000 };
-            if ext & reg_bits != 0 {
+            // An offset or width in Dn leaves the upper bits of its field.
+            let field_bits = (if ext & 0x0800 != 0 { 0x0600 } else { 0 })
+                | (if ext & 0x0020 != 0 { 0x0018 } else { 0 });
+            if ext & (reg_bits | field_bits) != 0 {
                 return Err("reserved bits set in the bitfield extension word".into());
             }
             let (mnemonic, has_dst_reg, dst_reg_is_source) = match sub {
@@ -1540,7 +1544,9 @@ fn parse_operands(
             }
             Ok((mnemonic.into(), operands, target_addr))
         }
+        ParserType::PmmuCond => decode_pmmu_cond(op, stream, inst_pc, cpu),
         ParserType::Pmove => {
+            let on_68851 = cpu_level(cpu) == 2;
             let ext = stream.read_word()?;
             let group_prefix = (ext >> 13) & 0x7;
 
@@ -1562,21 +1568,52 @@ fn parse_operands(
                     // F000 2400, `pflush #0,#0` -> F000 3010,
                     // `pflush #3,#7` -> F000 30F3,
                     // `pflush #2,#4,(a0)` -> F010 3892.
+                    //
+                    // Mode 000 is PLOADR/PLOADW #fc,<ea>. Anything with
+                    // reserved bits set is data: decoded as one of these it
+                    // would assemble back to other bytes.
+                    //
+                    // The 68851 adds PVALID (010, 011), the shared entries
+                    // (101, 111) and a fourth mask bit.
                     let mode = (ext >> 10) & 0x7;
-                    if mode == 0b001 {
-                        return Ok(("pflusha".into(), operands, target_addr));
+                    if on_68851 && (ext == 0x2800 || ext & 0xFFF8 == 0x2C00) {
+                        operands.push(if ext == 0x2800 {
+                            DecodedOperand::special("val")
+                        } else {
+                            DecodedOperand::from_ea(EAOperand::AddrReg((ext & 0x7) as u8))
+                        });
+                        operands.push(DecodedOperand::from_ea(decode_mmu_ea(
+                            op, stream, inst_pc, cpu,
+                        )?));
+                        return Ok(("pvalid".into(), operands, target_addr));
                     }
-                    let mask = (ext >> 5) & 0x7;
-                    let fc = ext & 0x7;
-                    operands.push(DecodedOperand::special(format!("#{}", fc)));
-                    operands.push(DecodedOperand::special(format!("#{}", mask)));
-                    if mode != 0b100 {
-                        let ea_mode = ((op >> 3) & 0x7) as u8;
-                        let ea_reg = (op & 0x7) as u8;
-                        let ea = decode_ea(ea_mode, ea_reg, "l", stream, inst_pc, cpu)?;
-                        operands.push(DecodedOperand::from_ea(ea));
+                    let is_flush = mode & 0b100 != 0;
+                    let mask_bits = if on_68851 && is_flush { 0xF } else { 0x7 };
+                    let mask = (ext >> 5) & mask_bits;
+                    let above_mask = ((ext >> 5) & 0x1F & !mask_bits) >> 3;
+                    let (mnemonic, has_ea) = match (mode, above_mask) {
+                        // The 68040 has a PFLUSHA of its own (F518).
+                        (0b001, 0) if op == 0xF000 && ext == 0x2400 && cpu_level(cpu) < 4 => {
+                            return Ok(("pflusha".into(), operands, target_addr));
+                        }
+                        (0b000, 0b10) if mask == 0 => ("ploadr", true),
+                        (0b000, 0b00) if mask == 0 => ("ploadw", true),
+                        (0b100, 0) if op == 0xF000 => ("pflush", false),
+                        (0b110, 0) => ("pflush", true),
+                        (0b101, 0) if on_68851 && op == 0xF000 => ("pflushs", false),
+                        (0b111, 0) if on_68851 => ("pflushs", true),
+                        _ => return Err("reserved PFLUSH/PLOAD extension word".into()),
+                    };
+                    operands.push(DecodedOperand::special(mmu_function_code(ext, on_68851)?));
+                    if is_flush {
+                        operands.push(DecodedOperand::special(format!("#{}", mask)));
                     }
-                    Ok(("pflush".into(), operands, target_addr))
+                    if has_ea {
+                        operands.push(DecodedOperand::from_ea(decode_mmu_ea(
+                            op, stream, inst_pc, cpu,
+                        )?));
+                    }
+                    Ok((mnemonic.into(), operands, target_addr))
                 }
                 0b100 => {
                     // PTESTR/PTESTW FC,<ea>,#level[,An]. Verified against
@@ -1587,14 +1624,14 @@ fn parse_operands(
                     let rw = (ext >> 9) & 1;
                     let a_bit = (ext >> 8) & 1;
                     let an = ((ext >> 5) & 0x7) as u8;
-                    let fc = ext & 0x1F;
+                    if (a_bit == 0 && an != 0) || (a_bit == 1 && level == 0) {
+                        return Err("reserved PTEST extension word".into());
+                    }
                     let mnemonic = if rw == 1 { "ptestr" } else { "ptestw" };
 
-                    let ea_mode = ((op >> 3) & 0x7) as u8;
-                    let ea_reg = (op & 0x7) as u8;
-                    let ea = decode_ea(ea_mode, ea_reg, "l", stream, inst_pc, cpu)?;
+                    let ea = decode_mmu_ea(op, stream, inst_pc, cpu)?;
 
-                    operands.push(DecodedOperand::special(format!("#{}", fc & 0x7)));
+                    operands.push(DecodedOperand::special(mmu_function_code(ext, on_68851)?));
                     operands.push(DecodedOperand::from_ea(ea));
                     operands.push(DecodedOperand::special(format!("#{}", level)));
                     if a_bit == 1 {
@@ -1606,21 +1643,46 @@ fn parse_operands(
                     // PMOVE <ea>,MRn / PMOVE MRn,<ea>. Verified against
                     // reference output for `pmove tc,(a0)`
                     // (F010 4200) and `pmove (a0),tc` (F010 4000).
-                    let mmu_field = (ext >> 10) & 0x3F;
-                    let reg_name = match (group_prefix, (mmu_field & 0x7)) {
-                        (0b010, 0b000) => "tc",
-                        (0b010, 0b010) => "srp",
-                        (0b010, 0b011) => "crp",
-                        (0b000, 0b010) => "tt0",
-                        (0b000, 0b011) => "tt1",
-                        (0b011, _) => "mmusr",
+                    // Bit 8 is PMOVEFD (68030), bits 4-2 the number of a
+                    // breakpoint register (68851).
+                    let p_register = (ext >> 10) & 0x7;
+                    let rw = (ext >> 9) & 1;
+                    let (reg_name, size) = match (group_prefix, p_register) {
+                        (0b010, 0b000) => ("tc", "l"),
+                        (0b010, 0b010) => ("srp", "q"),
+                        (0b010, 0b011) => ("crp", "q"),
+                        (0b000, 0b010) if !on_68851 => ("tt0", "l"),
+                        (0b000, 0b011) if !on_68851 => ("tt1", "l"),
+                        (0b011, 0b000) if on_68851 => ("psr", "w"),
+                        (0b011, 0b000) => ("mmusr", "w"),
+                        (0b010, 0b001) if on_68851 => ("drp", "q"),
+                        (0b010, 0b100) if on_68851 => ("cal", "b"),
+                        (0b010, 0b101) if on_68851 => ("val", "b"),
+                        (0b010, 0b110) if on_68851 => ("scc", "b"),
+                        (0b010, 0b111) if on_68851 => ("ac", "w"),
+                        (0b011, 0b001) if on_68851 && rw == 1 => ("pcsr", "w"),
+                        (0b011, 0b100) if on_68851 => ("bad", "w"),
+                        (0b011, 0b101) if on_68851 => ("bac", "w"),
                         _ => return Err("unknown PMOVE MMU register group".into()),
                     };
-                    let rw = (ext >> 9) & 1;
+                    let numbered = matches!(reg_name, "bad" | "bac");
+                    let fd = ext & 0x0100 != 0;
+                    if ext & 0x00FF & !(if numbered { 0x1C } else { 0 }) != 0
+                        || (fd && (on_68851 || rw == 1 || size == "w"))
+                    {
+                        return Err("PMOVE extension word with reserved bits".into());
+                    }
+                    let reg_name = if numbered {
+                        format!("{reg_name}{}", (ext >> 2) & 0x7)
+                    } else {
+                        reg_name.to_string()
+                    };
 
-                    let ea_mode = ((op >> 3) & 0x7) as u8;
-                    let ea_reg = (op & 0x7) as u8;
-                    let ea = decode_ea(ea_mode, ea_reg, "l", stream, inst_pc, cpu)?;
+                    let ea = if on_68851 {
+                        decode_68851_ea(op, size, rw == 1, stream, inst_pc, cpu)?
+                    } else {
+                        decode_mmu_ea(op, stream, inst_pc, cpu)?
+                    };
 
                     if rw == 0 {
                         // memory-to-register
@@ -1631,7 +1693,13 @@ fn parse_operands(
                         operands.push(DecodedOperand::special(reg_name));
                         operands.push(DecodedOperand::from_ea(ea));
                     }
-                    Ok(("pmove".into(), operands, target_addr))
+                    let mnemonic = if fd { "pmovefd" } else { "pmove" };
+                    Ok((mnemonic.into(), operands, target_addr))
+                }
+                0b101 if on_68851 && ext == 0xA000 => {
+                    let ea = decode_68851_ea(op, "q", false, stream, inst_pc, cpu)?;
+                    operands.push(DecodedOperand::from_ea(ea));
+                    Ok(("pflushr".into(), operands, target_addr))
                 }
                 _ => Err("unknown MMU extension word group prefix".into()),
             }
@@ -1767,6 +1835,113 @@ fn parse_operands(
     }
 }
 
+/// PBcc, PDBcc, PScc and PTRAPcc of the 68851.
+fn decode_pmmu_cond(
+    op: u16,
+    stream: &mut InstructionStream,
+    inst_pc: u32,
+    cpu: &str,
+) -> Result<(String, Vec<DecodedOperand>, Option<u32>), String> {
+    let condition = |word: u16| {
+        m68k_core::opcodes::PMMU_CONDITIONS
+            .get(word as usize)
+            .map(|c| c.to_lowercase())
+            .ok_or_else(|| format!("reserved PMMU condition ${word:04x}"))
+    };
+    let (mode, reg) = (((op >> 3) & 0x7) as u8, (op & 0x7) as u8);
+    if op & 0x80 != 0 {
+        let cc = condition(op & 0x3F)?;
+        let base = stream.current_pc();
+        let (suffix, disp) = if op & 0x40 != 0 {
+            (".l", stream.read_long()? as i32)
+        } else {
+            ("", sign_extend_16(stream.read_word()?))
+        };
+        let target = base.wrapping_add_signed(disp);
+        let operand = DecodedOperand::from_ea(EAOperand::AbsoluteLong(target));
+        return Ok((format!("pb{cc}{suffix}"), vec![operand], Some(target)));
+    }
+    let cc = condition(stream.read_word()?)?;
+    match (mode, reg) {
+        (1, _) => {
+            let base = stream.current_pc();
+            let target = base.wrapping_add_signed(sign_extend_16(stream.read_word()?));
+            let operands = vec![
+                DecodedOperand::from_ea(EAOperand::DataReg(reg)),
+                DecodedOperand::from_ea(EAOperand::AbsoluteLong(target)),
+            ];
+            Ok((format!("pdb{cc}"), operands, Some(target)))
+        }
+        (7, 2) => {
+            let operand = DecodedOperand::special(format!("#${:04x}", stream.read_word()?));
+            Ok((format!("ptrap{cc}.w"), vec![operand], None))
+        }
+        (7, 3) => {
+            let operand = DecodedOperand::special(format!("#${:08x}", stream.read_long()?));
+            Ok((format!("ptrap{cc}.l"), vec![operand], None))
+        }
+        (7, 4) => Ok((format!("ptrap{cc}"), Vec::new(), None)),
+        (7, 5..) => Err("unknown PTRAPcc mode".into()),
+        _ => {
+            let ea = decode_ea(mode, reg, "b", stream, inst_pc, cpu)?;
+            Ok((format!("ps{cc}"), vec![DecodedOperand::from_ea(ea)], None))
+        }
+    }
+}
+
+/// The operand of a 68851 PMOVE or PFLUSHR: any mode, alterable for a
+/// store; a quad word (`q`) fits no register and no immediate.
+fn decode_68851_ea(
+    op: u16,
+    size: &str,
+    store: bool,
+    stream: &mut InstructionStream,
+    inst_pc: u32,
+    cpu: &str,
+) -> Result<EAOperand, String> {
+    let (mode, reg) = (((op >> 3) & 0x7) as u8, (op & 0x7) as u8);
+    let quad = size == "q";
+    if (quad && (mode < 2 || (mode == 7 && reg == 4))) || (store && mode == 7 && reg > 1) {
+        return Err("addressing mode not allowed for this MMU register".into());
+    }
+    decode_ea(
+        mode,
+        reg,
+        if quad { "l" } else { size },
+        stream,
+        inst_pc,
+        cpu,
+    )
+}
+
+/// The function code operand of an MMU instruction, from the low five bits
+/// of its extension word: three bits, four on the 68851.
+fn mmu_function_code(ext: u16, on_68851: bool) -> Result<String, String> {
+    match ext & 0x1F {
+        0b00_000 => Ok("sfc".into()),
+        0b00_001 => Ok("dfc".into()),
+        fc @ 0b01_000..=0b01_111 => Ok(format!("d{}", fc & 0x7)),
+        fc @ 0b10_000..=0b10_111 => Ok(format!("#{}", fc & 0x7)),
+        fc @ 0b11_000..=0b11_111 if on_68851 => Ok(format!("#{}", fc & 0xF)),
+        _ => Err("reserved MMU function code".into()),
+    }
+}
+
+/// The operand of an MMU instruction the 68030 has too, which has to be control
+/// alterable.
+fn decode_mmu_ea(
+    op: u16,
+    stream: &mut InstructionStream,
+    inst_pc: u32,
+    cpu: &str,
+) -> Result<EAOperand, String> {
+    let (mode, reg) = (((op >> 3) & 0x7) as u8, (op & 0x7) as u8);
+    if matches!(mode, 0 | 1 | 3 | 4) || (mode == 7 && reg > 1) {
+        return Err("MMU operand must be control alterable".into());
+    }
+    decode_ea(mode, reg, "l", stream, inst_pc, cpu)
+}
+
 /// The condition of an FScc/FDBcc/FTRAPcc extension word, whose bits 15-6
 /// must be zero: masking them off decoded words the CPU rejects.
 fn fpu_condition_word(word: u16) -> Result<u16, String> {
@@ -1845,7 +2020,11 @@ const FTST: u16 = 0x3A;
 
 /// "Short" (rounding-precision-forcing) FPU opclass/opmode to mnemonic.
 /// Shares its table with the encoder, in `m68k-core`.
-fn fpu_short_name(cmd: u16) -> Option<&'static str> {
+/// The 68881/68882 have no such opmodes.
+fn fpu_short_name(cmd: u16, cpu: &str) -> Option<&'static str> {
+    if cpu_level(cpu) < 4 {
+        return None;
+    }
     m68k_core::opcodes::fpu_short_mnemonic(cmd)
 }
 
@@ -1933,6 +2112,9 @@ fn decode_fpu_cpgen(
                 }
                 format!("d{}", (ext >> 4) & 0x7)
             } else {
+                if ext & 0x0700 != 0 || ext & 0xFF == 0 {
+                    return Err("FMOVEM static list empty or with reserved bits set".into());
+                }
                 let raw_mask = (ext & 0xFF) as u8;
                 let mask = if is_predec {
                     raw_mask
@@ -1943,7 +2125,10 @@ fn decode_fpu_cpgen(
             };
             // Memory only: -(An) to store, (An)+ to load, nothing written
             // to PC-relative or immediate.
+            // The list order belongs to the mode.
             let bad = ea_mode < 2
+                || (ea_mode == 7 && ea_reg == 4)
+                || is_predec != (ea_mode == 4)
                 || (dr == 1 && (ea_mode == 3 || (ea_mode == 7 && ea_reg >= 2)))
                 || (dr == 0 && ea_mode == 4);
             if bad {
@@ -1968,6 +2153,7 @@ fn decode_fpu_cpgen(
             // FPIAR; nothing is stored to PC-relative or immediate.
             let single = mask.count_ones() == 1;
             let bad = mask == 0
+                || ext & 0x03FF != 0
                 || (ea_mode == 0 && !single)
                 || (ea_mode == 1 && mask != 1)
                 || (ea_mode == 7 && ea_reg == 4 && !single)
@@ -2006,8 +2192,10 @@ fn decode_fpu_cpgen(
             }
 
             if group == 0b010 && fmt == 0b111 {
-                // FMOVECR #rom_offset,FPn: no EA is consumed (bits 5-0 of op are ignored
-                // by real hardware here, but stay in the same opword as a normal cpGEN op).
+                // FMOVECR #rom_offset,FPn takes no EA; its field is zero.
+                if op & 0x3F != 0 {
+                    return Err("FMOVECR with an addressing mode".into());
+                }
                 let rom_offset = ext & 0x7F;
                 operands.push(DecodedOperand::special(format!("#${:x}", rom_offset)));
                 operands.push(DecodedOperand::special(format!("fp{}", rm_dst)));
@@ -2036,6 +2224,9 @@ fn decode_fpu_cpgen(
                     };
                     format!("{{#{}}}", k)
                 } else {
+                    if cmd & 0xF != 0 {
+                        return Err("dynamic k-factor with reserved bits set".into());
+                    }
                     format!("{{d{}}}", (cmd >> 4) & 0x7)
                 };
                 let ea = decode_ea(ea_mode, ea_reg, "p", stream, inst_pc, cpu)?;
@@ -2047,13 +2238,14 @@ fn decode_fpu_cpgen(
                 // FSINCOS <ea>,FPc:FPd - cmd bits 6-3 = 0110, cos_dst in cmd bits 2-0,
                 // sin_dst (the "destination register" field) in ext bits 9-7.
                 let cos_dst = cmd & 0x7;
-                let ea = decode_ea(ea_mode, ea_reg, fpu_fmt_suffix(fmt), stream, inst_pc, cpu)?;
+                let suffix = fpu_fmt_suffix(fmt);
+                let ea = decode_ea(ea_mode, ea_reg, suffix, stream, inst_pc, cpu)?;
                 operands.push(DecodedOperand::from_ea(ea));
                 operands.push(DecodedOperand::special(format!(
                     "fp{}:fp{}",
                     cos_dst, rm_dst
                 )));
-                return Ok(("fsincos".into(), operands, target_addr));
+                return Ok((format!("fsincos.{suffix}"), operands, target_addr));
             }
 
             // Opclass 011 is FMOVE FPn,<ea> and nothing else: bits 6-0
@@ -2063,7 +2255,7 @@ fn decode_fpu_cpgen(
                 return Err("FMOVE to memory with a non-zero opmode field".into());
             }
             let base_mnemonic = fpu_arith_name(cmd)
-                .or_else(|| fpu_short_name(cmd))
+                .or_else(|| fpu_short_name(cmd, cpu))
                 .ok_or("unknown FPU arithmetic opclass/opmode")?;
             let suffix = fpu_fmt_suffix(fmt);
             let ea = decode_ea(ea_mode, ea_reg, suffix, stream, inst_pc, cpu)?;
@@ -2090,6 +2282,9 @@ fn decode_fpu_cpgen(
         0b000 => {
             // FPn,FPm (reg-reg) or FPn (monadic, src==dst): R/M=0, source register in
             // bits 12-10, destination register in bits 9-7, opclass/opmode in bits 6-0.
+            if op & 0x3F != 0 {
+                return Err("FPU register operation with an addressing mode".into());
+            }
             let src_reg = (ext >> 10) & 0x7;
             let dst_reg = (ext >> 7) & 0x7;
             let cmd = ext & 0x7F;
@@ -2106,7 +2301,7 @@ fn decode_fpu_cpgen(
             }
 
             let mnemonic = fpu_arith_name(cmd)
-                .or_else(|| fpu_short_name(cmd))
+                .or_else(|| fpu_short_name(cmd, cpu))
                 .ok_or("unknown FPU arithmetic opclass/opmode")?;
             operands.push(DecodedOperand::special(format!("fp{}", src_reg)));
             if !(cmd == FTST && dst_reg == 0) {

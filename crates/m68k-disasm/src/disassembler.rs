@@ -187,8 +187,9 @@ fn targets_code(mnemonic: &str) -> bool {
     matches!(stem, "bra" | "bsr" | "jmp" | "jsr")
         || (stem.starts_with('b') && stem.len() == 3)
         || stem.starts_with("db")
-        || stem.starts_with("fb")
-        || stem.starts_with("fdb")
+        || ["fb", "fdb", "pb", "pdb"]
+            .iter()
+            .any(|p| stem.starts_with(p))
 }
 
 /// One decoded line of output: an instruction or a data word, with its

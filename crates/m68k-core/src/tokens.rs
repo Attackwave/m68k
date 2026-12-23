@@ -276,7 +276,7 @@ fn split_line_as(line: &str, mode: Operands) -> (Option<String>, String, String,
             .next()
             .unwrap_or(mnem_full)
             .to_lowercase();
-        if is_mnemonic(&mnem) {
+        if is_mnemonic(&mnem) || is_coprocessor_mnemonic(&mnem) {
             return parse_rest_with_label(rest, Some(parts[0].to_string()), mode);
         }
     }
@@ -528,6 +528,22 @@ pub fn is_mnemonic(word: &str) -> bool {
     }
 
     false
+}
+
+/// MMU, cache and FPU instructions that [`is_mnemonic`]'s table holds only
+/// as a family. Kept apart from it: that one also says which words cannot be
+/// labels, and these stay usable as such.
+fn is_coprocessor_mnemonic(word: &str) -> bool {
+    let w = word.to_uppercase();
+    match w.as_str() {
+        "FMOVE" | "FMOVEM" | "FMOVECR" | "FSINCOS" | "FSAVE" | "FRESTORE" | "FTST" | "FCMP"
+        | "FNOP" | "PFLUSHN" => true,
+        _ if w.starts_with('F') => {
+            crate::opcodes::fpu_arith_code(&w).is_some()
+                || crate::opcodes::fpu_short_code(&w).is_some()
+        }
+        _ => crate::cpu_gate::min_cpu_for_mnemonic(&w).is_some(),
+    }
 }
 
 /// The 68040 cache instructions take a cache-scope name as their first

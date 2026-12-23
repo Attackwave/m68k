@@ -1228,18 +1228,36 @@ pub fn encode_instruction(
         // FNOP
         "FNOP" => Ok(enc_fnop()),
 
-        // PMOVE <ea>,MMUreg or PMOVE MMUreg,<ea> (68030+)
-        "PMOVE" => match (src, dst) {
-            (Some(mmu @ (Operand::Special(_) | Operand::Immediate(_))), Some(ea_op)) => {
-                enc_pmove(ea_op, mmu, false, pc + 6, cpu)
+        // PBcc, PDBcc, PScc, PTRAPcc (68851)
+        _ if let Some((kind, cc)) = m68k_core::opcodes::pmmu_conditional(mnemonic) => {
+            use m68k_core::opcodes::PmmuCond;
+            let err = |what: &str| Err(AsmError::new(format!("{mnemonic} requires {what}")));
+            match kind {
+                PmmuCond::Branch => match dst.or(src).and_then(branch_target_address) {
+                    Some(t) => enc_pbcc(cc, t, pc + 2, size),
+                    None => err("an address operand"),
+                },
+                PmmuCond::DecrementBranch => match (src, dst.and_then(branch_target_address)) {
+                    (Some(Operand::DataReg(rn)), Some(t)) => enc_pdbcc(cc, *rn, t, pc + 4),
+                    _ => err("Dn and an address operand"),
+                },
+                PmmuCond::Set => match src.or(dst) {
+                    Some(d) => enc_pscc(cc, d, pc + 6, cpu),
+                    None => err("a destination operand"),
+                },
+                PmmuCond::Trap => match src.or(dst) {
+                    None => Ok(enc_ptrapcc(cc, None)),
+                    Some(Operand::Immediate(v)) => {
+                        Ok(enc_ptrapcc(cc, Some((*v, size.unwrap_or("w")))))
+                    }
+                    Some(_) => err("an immediate operand or none"),
+                },
             }
-            (Some(ea_op), Some(mmu @ (Operand::Special(_) | Operand::Immediate(_)))) => {
-                enc_pmove(ea_op, mmu, true, pc + 6, cpu)
-            }
-            _ => Err(AsmError::new(
-                "PMOVE requires one MMU register and one EA operand",
-            )),
-        },
+        }
+
+        // HALT / PULSE (68060 emulator support)
+        "HALT" => Ok(vec![0x4AC8]),
+        "PULSE" => Ok(vec![0x4ACC]),
 
         // PTESTR/PTESTW FC,<ea>,#level[,An] (68030+) require 3-4 operands
         // and are handled in Assembler::encode_instruction_line, like
@@ -1338,7 +1356,7 @@ pub fn encode_instruction(
         // encode_instruction_ex instead.
         "PFLUSH" => match (src, dst) {
             (Some(Operand::Immediate(fc)), Some(Operand::Immediate(mask))) => {
-                enc_pflush_no_ea(crate::enc_mmu::fc_immediate(*fc)?, *mask, cpu)
+                enc_pflush_no_ea(crate::enc_mmu::fc_immediate(*fc, cpu)?, *mask, false, cpu)
             }
             _ => Err(AsmError::new("PFLUSH requires #fc,#mask or #fc,#mask,<ea>")),
         },
@@ -1373,16 +1391,17 @@ pub fn encode_instruction_ex(
         return match (src, dst, extra) {
             (Some(Operand::Immediate(fc)), Some(Operand::Immediate(mask)), Some(ea_op)) => {
                 enc_pflush(
-                    crate::enc_mmu::fc_immediate(*fc)?,
+                    crate::enc_mmu::fc_immediate(*fc, cpu)?,
                     *mask,
                     ea_op,
+                    false,
                     pc + 6,
                     cpu,
                 )
             }
             // Two operands: the no-EA form.
             (Some(Operand::Immediate(fc)), Some(Operand::Immediate(mask)), None) => {
-                enc_pflush_no_ea(crate::enc_mmu::fc_immediate(*fc)?, *mask, cpu)
+                enc_pflush_no_ea(crate::enc_mmu::fc_immediate(*fc, cpu)?, *mask, false, cpu)
             }
             _ => Err(AsmError::new("PFLUSH requires #fc,#mask or #fc,#mask,<ea>")),
         };
@@ -1514,7 +1533,7 @@ mod tests {
             assert_eq!(words_to_bytes(&words), expected, "PFLUSH #{},#{}", fc, mask);
         }
 
-        // 68030+ only.
+        // From the 68020 (with a 68851) on.
         assert!(
             encode_instruction(
                 "PFLUSH",
@@ -1522,7 +1541,7 @@ mod tests {
                 Some(&Operand::Immediate(0)),
                 Some(&Operand::Immediate(0)),
                 0,
-                "68020"
+                "68010"
             )
             .is_err()
         );

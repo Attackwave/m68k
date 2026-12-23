@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -5,7 +6,7 @@ use std::process;
 
 use clap::{Parser, ValueEnum};
 use m68k_asm::amiga_hunk_writer::{LineOf, generate_relocatable_hunk_exe};
-use m68k_asm::assembler::Assembler;
+use m68k_asm::assembler::{AssembledInstruction, Assembler};
 use m68k_asm::atari_prg_writer::generate_prg;
 use m68k_asm::directives::SectionKind;
 use m68k_asm::ieee695::generate_ieee695_sections;
@@ -14,6 +15,11 @@ use m68k_asm::output::{
     generate_binary_from, generate_elf_sections, generate_intel_hex, generate_srecord,
     next_power_of_two, pad_image,
 };
+use m68k_core::addressing::InstructionStream;
+use m68k_core::cpu_gate::MinCpu;
+use m68k_core::cycles::{Timing, instruction_timing};
+use m68k_core::tokens::split_line;
+use m68k_disasm::decoder::{DecodeResult, decode_next};
 
 #[derive(Parser, Debug)]
 #[command(name = "m68k-asm", version)]
@@ -288,38 +294,25 @@ fn depfile_contents(target: &Path, source: Option<&Path>, deps: &[PathBuf]) -> S
     out
 }
 
+/// Timing of an emitted instruction. It follows the encoded words, not the
+/// source text: those say which size a displacement got, and what
+/// `--optimize` made of the line.
+fn encoded_timing(instr: &AssembledInstruction, cpu: MinCpu, source: &str) -> Option<Timing> {
+    let bytes: Vec<u8> = instr.words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    let len = bytes.len();
+    let mut stream = InstructionStream::new(&bytes, instr.pc);
+    let text = match decode_next(&mut stream, cpu.name()) {
+        Ok((_, DecodeResult::Instruction(decoded))) if decoded.raw_bytes.len() == len => {
+            format!("\t{}", decoded.format(&HashMap::new()))
+        }
+        _ => source.to_string(),
+    };
+    let (_, mnemonic, size, operands) = split_line(&text);
+    instruction_timing(cpu, &mnemonic, &size, &operands)
+}
+
 /// A mnemonic that is an instruction, as opposed to data or a directive,
 /// so a missing timing is worth counting.
-/// The instruction as encoded, where `--optimize` relaxed it: BSR/BRA
-/// for a JSR/JMP, `(d16,PC)` for an LEA/PEA of an absolute address.
-fn relaxed_form(
-    words: &[u16],
-    mnemonic: String,
-    size: String,
-    mut operands: Vec<String>,
-) -> (String, String, Vec<String>) {
-    let Some(&op) = words.first() else {
-        return (mnemonic, size, operands);
-    };
-    match mnemonic.to_ascii_lowercase().as_str() {
-        "jsr" if op & 0xFF00 == 0x6100 => ("bsr".into(), branch_form(op), operands),
-        "jmp" if op & 0xFF00 == 0x6000 => ("bra".into(), branch_form(op), operands),
-        "lea" | "pea" if op & 0x3F == 0x3A && !operands.is_empty() => {
-            operands[0] = "(0,pc)".into();
-            (mnemonic, size, operands)
-        }
-        _ => (mnemonic, size, operands),
-    }
-}
-
-fn branch_form(op: u16) -> String {
-    if op & 0xFF == 0 {
-        "w".into()
-    } else {
-        "s".into()
-    }
-}
-
 fn is_timed_instruction(mnemonic: &str) -> bool {
     !mnemonic.is_empty() && !m68k_core::tokens::is_directive(mnemonic)
 }
@@ -818,9 +811,10 @@ fn write_auxiliary_outputs(asm: &Assembler, args: &Args, input_name: &str) -> Re
             "Address", "Bytes", "Cycles", "Source"
         ));
         listing.push_str(&format!("{:-<8} {:-<20} {:-<7} {:-<}\n", "", "", "", ""));
-        // 68000 clock periods per instruction (M68000 user's manual,
-        // section 8), summed at the end. Lines without a 68000 timing
-        // (data, 68020+ forms) stay blank and are counted.
+        // Clocks per instruction on the CPU in force on its line, summed at
+        // the end. Instructions the manual of that model has no time for
+        // stay blank and are counted.
+        let mut models: Vec<&str> = Vec::new();
         let (mut cyc_min, mut cyc_max, mut cyc_unknown) = (0u32, Some(0u32), 0u32);
         for instr in &asm.code {
             let bytes_str: Vec<String> = instr
@@ -835,12 +829,15 @@ fn write_auxiliary_outputs(asm: &Assembler, args: &Args, input_name: &str) -> Re
             // Only the trailing whitespace goes: an instruction without operands
             // moved to column 0 would read as a label and lose its cycles.
             let source = instr.source.as_deref().unwrap_or("").trim_end();
-            let (_, mnemonic, size, operands) = m68k_core::tokens::split_line(source);
-            // `--optimize` may have relaxed a JSR/JMP to BSR/BRA and an
-            // LEA/PEA to the PC-relative form: the opword says which was
-            // emitted, and the timing follows the opword, not the text.
-            let (mnemonic, size, operands) = relaxed_form(&instr.words, mnemonic, size, operands);
-            let timing = m68k_core::cycles::instruction_timing(&mnemonic, &size, &operands);
+            let (_, mnemonic, ..) = split_line(source);
+            let cpu = instr.cpu.unwrap_or(MinCpu::Mc68000);
+            let is_instruction = is_timed_instruction(&mnemonic);
+            if is_instruction && !models.contains(&cpu.name()) {
+                models.push(cpu.name());
+            }
+            let timing = is_instruction
+                .then(|| encoded_timing(instr, cpu, source))
+                .flatten();
             let cycles = match &timing {
                 Some(t) => {
                     cyc_min += t.min;
@@ -848,7 +845,7 @@ fn write_auxiliary_outputs(asm: &Assembler, args: &Args, input_name: &str) -> Re
                     t.label.clone()
                 }
                 None => {
-                    if is_timed_instruction(&mnemonic) {
+                    if is_instruction {
                         cyc_unknown += 1;
                     }
                     String::new()
@@ -862,9 +859,13 @@ fn write_auxiliary_outputs(asm: &Assembler, args: &Args, input_name: &str) -> Re
                 source
             ));
         }
+        if models.is_empty() {
+            models.push(&asm.cpu);
+        }
+        let model = models.join("/");
         let max = cyc_max.map_or("no bound".to_string(), |m| m.to_string());
         listing.push_str(&format!(
-            "\n; 68000 cycles: {cyc_min} min, {max} max, {cyc_unknown} instructions without timing\n"
+            "\n; {model} cycles: {cyc_min} min, {max} max, {cyc_unknown} instructions without timing\n"
         ));
         fs::write(listing_path, &listing)
             .map_err(|e| format!("cannot write listing '{}': {}", listing_path.display(), e))?;

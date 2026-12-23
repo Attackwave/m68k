@@ -13,7 +13,8 @@ pmove (a0),tt1 | f0100c00
 pmove tt1,(a0) | f0100e00
 pmove (a0),mmusr | f0106000
 pmove mmusr,(a0) | f0106200
-pflusha | f0002400
+# The 68040/68060 instruction (PRM, GNU as); F000 2400 is the 68030 one.
+pflusha | f518
 pflush #0,#0 | f0003010
 pflush #0,#0,(a0) | f0103810
 pflushn (a0) | f500
