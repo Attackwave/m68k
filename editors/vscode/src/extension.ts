@@ -133,14 +133,12 @@ interface CycleSum {
   max: number | null;
   instructions: number;
   unknown: number;
+  cpu: string;
 }
 
-/// Status bar readout of the 68000 cycles in the selection.
+/// Status bar readout of the cycles in the selection.
 function cycleReadout(): vscode.Disposable {
   const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-  item.tooltip =
-    '68000 cycles of the selected instructions (zero wait states). ' +
-    'Chip RAM accesses can take longer while custom chip DMA is busy.';
   let pending: NodeJS.Timeout | undefined;
 
   const update = async (editor: vscode.TextEditor | undefined) => {
@@ -163,6 +161,12 @@ function cycleReadout(): vscode.Disposable {
     const cycles = sum.max === null ? `≥${sum.min}` : sum.min === sum.max ? `${sum.min}` : `${sum.min}–${sum.max}`;
     const unknown = sum.unknown ? ` (+${sum.unknown} unknown)` : '';
     item.text = `$(clock) ${cycles} cycles · ${sum.instructions} instr${unknown}`;
+    item.tooltip =
+      sum.cpu === '68000' || sum.cpu === '68010'
+        ? `${sum.cpu} cycles of the selected instructions (zero wait states). ` +
+          'Chip RAM accesses can take longer while custom chip DMA is busy.'
+        : `${sum.cpu} cycles of the selected instructions, an estimate: ` +
+          'everything cached, overlap between instructions not counted.';
     item.show();
   };
 

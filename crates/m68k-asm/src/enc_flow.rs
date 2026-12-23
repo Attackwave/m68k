@@ -102,6 +102,23 @@ pub fn enc_bcc_sized(
     }
 }
 
+/// The 32-bit form of BRA/BSR/Bcc, whatever the distance: an explicit `.L`
+/// asks for it, and relaxation reserved its 6 bytes.
+pub fn enc_branch_long(mnemonic: &str, disp: i32, cpu: &str) -> Result<Vec<u16>, AsmError> {
+    if crate::ea_encode::cpu_level(cpu) < 2 {
+        return Err(AsmError::new(format!(
+            "{}.L requires 68020 or later; use .W",
+            mnemonic.to_uppercase()
+        )));
+    }
+    let base = match mnemonic {
+        "bra" => 0x6000,
+        "bsr" => 0x6100,
+        _ => 0x6000 | ((cond_code(mnemonic.strip_prefix('b').unwrap_or(mnemonic))? as u16) << 8),
+    };
+    Ok(vec![base | 0xFF, (disp >> 16) as u16, disp as u16])
+}
+
 /// Encode BRA instruction.
 pub fn enc_bra(target: i32, pc: u32, cpu: &str) -> Result<Vec<u16>, AsmError> {
     enc_bcc("t", target, pc, cpu)
@@ -320,18 +337,25 @@ pub fn enc_movec(src: &Operand, dst: &Operand, cpu: &str) -> Result<Vec<u16>, As
         }
     }
 
+    // USP parses as the special register of `MOVE USP,An`.
+    let control = |op: &Operand| match op {
+        Operand::Immediate(cr) => Some(*cr),
+        Operand::Special(name) if name == "USP" => Some(0x800),
+        _ => None,
+    };
+
     // MOVEC Rn,Cr — general register to control register.
-    if let Operand::Immediate(cr) = dst
+    if let Some(cr) = control(dst)
         && let Some(reg) = reg_field(src)
     {
-        return Ok(vec![0x4E7B, check(*cr)? | reg]);
+        return Ok(vec![0x4E7B, check(cr)? | reg]);
     }
 
     // MOVEC Cr,Rn — control register to general register.
-    if let Operand::Immediate(cr) = src
+    if let Some(cr) = control(src)
         && let Some(reg) = reg_field(dst)
     {
-        return Ok(vec![0x4E7A, check(*cr)? | reg]);
+        return Ok(vec![0x4E7A, check(cr)? | reg]);
     }
 
     Err(AsmError::new("MOVEC requires Rn,CR or CR,Rn operands"))

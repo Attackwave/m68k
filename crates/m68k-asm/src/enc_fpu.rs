@@ -367,7 +367,7 @@ pub fn enc_fmovem_ctrl_to_mem(
         dst,
         "l",
         ext_pc,
-        ea::CONTROL_ALT | ea::APREDEC | single_dreg(ctrl_mask) | fpiar_areg(ctrl_mask),
+        ea::ALTERABLE_MEMORY | single_dreg(ctrl_mask) | fpiar_areg(ctrl_mask),
         cpu,
     )?;
     let ext = (5u16 << 13) | ((ctrl_mask as u16) << 10);
@@ -388,7 +388,7 @@ pub fn enc_fmovem_mem_to_ctrl(
         src,
         "l",
         ext_pc,
-        ea::CONTROL | ea::APOSTINC | single_source(ctrl_mask),
+        ea::CONTROL | ea::APOSTINC | ea::APREDEC | single_source(ctrl_mask),
         cpu,
     )?;
     let ext = (4u16 << 13) | ((ctrl_mask as u16) << 10);
@@ -695,6 +695,22 @@ mod tests {
         let src = Operand::AddrRegPostInc(0);
         let words = enc_fmovem_mem_to_ctrl(&src, 0b110, 0, "68020").unwrap();
         assert_eq!(words, vec![0xF218, 0x9800]);
+    }
+
+    /// A single control register takes any alterable mode, FPIAR also An;
+    /// words as GNU as encodes them.
+    #[test]
+    fn control_register_addressing_modes() {
+        let inc = Operand::AddrRegPostInc(0);
+        let dec = Operand::AddrRegPreDec(0);
+        let a1 = Operand::AddrReg(1);
+        let store = |mask, op| enc_fmovem_ctrl_to_mem(mask, op, 0, "68020");
+        let load = |mask, op| enc_fmovem_mem_to_ctrl(op, mask, 0, "68020");
+        assert_eq!(store(0b001, &inc).unwrap(), [0xF218, 0xA400]);
+        assert_eq!(load(0b100, &dec).unwrap(), [0xF220, 0x9000]);
+        assert_eq!(store(0b001, &a1).unwrap(), [0xF209, 0xA400]);
+        assert!(store(0b100, &a1).is_err());
+        assert!(store(0b110, &a1).is_err());
     }
 
     #[test]

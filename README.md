@@ -8,7 +8,7 @@ A robust, modular, and fast two-pass assembler and disassembler for the Motorola
   - **Pass 1**: Performs sequential decoding of instructions and automatically discovers local branch and jump targets to generate label names.
   - **Pass 2**: Formats the final assembly output, replacing absolute offsets with the discovered branch labels.
 - **CPU limits**: Constrains decoding based on target CPU models: `68000`, `68010`, `68020`, `68030`, `68040`, `68060`.
-- **FPU & MMU Support**: Complete decoding of coprocessor instructions, including complex floating-point instructions (`FMOVECR`, `FSINCOS`, transcendentals) and MMU structures (`PMOVE`, `PFLUSH`, `PTEST`).
+- **FPU & MMU Support**: Complete decoding of coprocessor instructions, including complex floating-point instructions (`FMOVECR`, `FSINCOS`, transcendentals) and MMU instructions (68030, 68040/68060 and the 68851 coprocessor of a 68020, including `PBcc`, `PScc`, `PDBcc`, `PTRAPcc`, `PVALID` and `PFLUSHR`).
 - **Bitfield Manipulation**: Decodes 68020+ bitfield instructions (`BFEXTU`, `BFINS`, etc.).
 - **Symbol Mapping**: Ability to feed a symbol file mapping absolute addresses to descriptive label names.
 - **Flexible Formatting**: Custom flags for outputting addresses, raw instruction hex bytes, uppercase mnemonics, and output redirection.
@@ -201,7 +201,7 @@ m68k-asm hello.s -f prg -o hello.prg          # Atari ST / TOS program
 - `-c`, `--cpu`: Target CPU model (`68000`, `68010`, `68020`, `68030`, `68040`, `68060`). Default is `68000`.
 - `--origin <addr>` — default origin if the source has no `ORG` (hex with `$` or `0x` prefix, or decimal).
 - `-f`, `--format`: Output format (`binary`, `srecord`, `intel-hex`, `elf`, `ieee695`, `hunk-exe`, `prg`). Default is `binary`.
-- `-l`/`--listing <file>` — write an address/bytes/cycles/source listing. The cycles column gives 68000 clock periods per instruction (`10/8` for a branch taken/not taken, `38-70` for a data-dependent range); the footer sums them.
+- `-l`/`--listing <file>` — write an address/bytes/cycles/source listing. The cycles column gives the clocks of each instruction on the selected CPU (`10/8` for a branch taken/not taken, `38-70` for a data-dependent range); the footer sums them. See [Cycle counts](#cycle-counts) for what a count means on each model.
 - `--sym <file>` — export the resolved symbol table.
 - `--map <file>` — export a memory map (address ranges per instruction).
 - `-V`, `--version` — print the version (all three tools).
@@ -310,6 +310,24 @@ label, with names longer than 8 characters in the GST extended form that
 holds 22) and a relocation table so the program can be loaded at any
 address. The same rule as for `hunk-exe` applies: only full 32-bit
 address fields can be relocated. Named sections are not allowed.
+
+### Cycle counts
+
+The listing and the language server take their counts from the execution time
+tables of each model's user's manual. What a count means differs:
+
+| CPU | Count |
+|---|---|
+| 68000, 68010 | Exact clock periods with zero wait states, instruction fetch included. The 68010's loop mode is not taken into account. |
+| 68020, 68030 | The cache case: the instruction comes from the on-chip cache and does not overlap its neighbours. `F` instructions are those of a 68881 at the CPU's clock; a 68882 is faster in a sequence. The hover adds the best and worst case (68020) and the time without cache (68030). |
+| 68040 | The clocks an instruction holds up the next one, with everything in the caches. The hover shows both pipeline stages. |
+| 68060 | The clocks of an instruction issued alone, with everything in the caches. Pairing makes a sequence up to twice as fast. Branches show the range from predicted to mispredicted. |
+
+From the 68020 on, the sum over several instructions is an estimate. Where a
+manual gives no time (a 68851 instruction, or one the 68040 or 68060 leaves to
+emulation software), the column stays empty and the footer counts the
+instruction as untimed. With `MACHINE` lines in the source, each instruction
+is timed for the CPU in force on its line.
 
 ### GNU as syntax (C compiler output)
 

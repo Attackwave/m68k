@@ -220,6 +220,28 @@ fn listing_counts_cycles_of_bare_instructions() {
     assert!(text.contains("; 68000 cycles: 20 min, 20 max"), "{text}");
 }
 
+/// The cycles column follows the CPU in force on each line and the size the
+/// displacement was encoded with.
+#[test]
+fn listing_times_the_cpu_of_each_line() {
+    let dir = std::env::temp_dir().join(format!("m68k-listing-cpu-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let listing = dir.join("out.lst");
+    let (ok, _, stderr) = run(
+        asm(),
+        &["-o", "-", "-l", listing.to_str().unwrap(), "-"],
+        b"off\tequ\t$200\n\trts\n\tmachine\t68020\n\tmove.w\toff(a0,d0.w),d1\n\tmachine\t68060\n\trts\n",
+    );
+    assert!(ok, "{stderr}");
+    let text = std::fs::read_to_string(&listing).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    // 16 + 9 (full format; a brief one takes 9 as well but 11 at worst) + 7.
+    assert!(
+        text.contains("; 68000/68020/68060 cycles: 32 min, 32 max, 0 instructions"),
+        "{text}"
+    );
+}
+
 #[test]
 fn pad_and_megadrive_checksum_finish_a_rom_image() {
     // A vector table and header of zeros, then two words of code.

@@ -1,10 +1,33 @@
-//! MC68000 instruction timing, from the execution time tables of the
-//! M68000 user's manual (section 8).
+//! Instruction timing of every CPU model, from the execution time tables
+//! of the user's manuals.
 //!
-//! Times are clock periods for a zero-wait-state bus: instruction fetch,
-//! operand accesses and effective address calculation included. On an
-//! Amiga, chip RAM accesses can be delayed by custom chip DMA, so these are
-//! lower bounds there.
+//! What a count means depends on the model:
+//!
+//! - 68000, 68010: clock periods for a zero-wait-state bus, instruction
+//!   fetch, operand accesses and effective address calculation included.
+//!   These are exact (sections 8 and 9 of the M68000 user's manual). On an
+//!   Amiga, chip RAM accesses can be delayed by custom chip DMA, so they are
+//!   lower bounds there. The 68010's loop mode is not taken into account.
+//! - 68020, 68030: the cache case, i.e. the instruction comes from the
+//!   on-chip cache and does not overlap its neighbours. Floating-point
+//!   instructions are those of a 68881 clocked like the CPU.
+//! - 68040: the clocks an instruction holds up the next one, everything
+//!   being in the caches.
+//! - 68060: the clocks of an instruction issued alone, everything being in
+//!   the caches; pairing makes a sequence up to twice as fast.
+//!
+//! From the 68020 on a sum over a sequence is an estimate. Instructions and
+//! addressing modes the manual of a model gives no time for have none here.
+
+mod fpcp;
+mod mc68010;
+mod mc68020;
+mod mc68040;
+mod mc68060;
+mod mode;
+
+use crate::cpu_gate::MinCpu;
+use mode::Insn;
 
 /// Addressing mode of one operand, as far as timing is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +85,7 @@ impl Timing {
             min: c,
             max: Some(c),
             label: c.to_string(),
-            detail: format!("{c} cycles"),
+            detail: format!("{c} cycle{}", if c == 1 { "" } else { "s" }),
         }
     }
 
@@ -75,12 +98,31 @@ impl Timing {
         }
     }
 
+    /// A maximum that the manual gives without the typical time.
+    fn at_most(c: u32) -> Self {
+        Self::range(c, c, format!("≤{c}"), format!("at most {c} cycles"))
+    }
+
+    /// A minimum, with what it takes to exceed it.
+    fn at_least(c: u32, more: &str) -> Self {
+        Timing {
+            min: c,
+            max: None,
+            label: format!("≥{c}"),
+            detail: format!("{c} cycles, more {more}"),
+        }
+    }
+
     /// Timing of a two-way instruction (branch taken or not).
     fn either(a: u32, a_what: &str, b: u32, b_what: &str) -> Self {
         Self::range(
             a.min(b),
             a.max(b),
-            format!("{a}/{b}"),
+            if a == b {
+                a.to_string()
+            } else {
+                format!("{a}/{b}")
+            },
             format!("{a} cycles {a_what}, {b} {b_what}"),
         )
     }
@@ -170,7 +212,12 @@ fn is_index_reg(s: &str) -> bool {
 
 /// Number of registers in a MOVEM register list such as `d0-d7/a0-a6`.
 pub fn register_count(list: &str) -> Option<u32> {
-    let mut n = 0;
+    register_kinds(list).map(|(d, a)| d + a)
+}
+
+/// Number of data and of address registers in a MOVEM register list.
+fn register_kinds(list: &str) -> Option<(u32, u32)> {
+    let mut regs = 0u16;
     for part in list.trim().to_ascii_lowercase().split('/') {
         let part = part.trim();
         let index = |r: &str| -> Option<u32> {
@@ -181,21 +228,79 @@ pub fn register_count(list: &str) -> Option<u32> {
                 _ => None,
             }
         };
-        n += match part.split_once('-') {
-            Some((a, b)) => index(b)?.checked_sub(index(a)?)? + 1,
-            None => {
-                index(part)?;
-                1
-            }
+        let (first, last) = match part.split_once('-') {
+            Some((a, b)) => (index(a)?, index(b)?),
+            None => (index(part)?, index(part)?),
         };
+        if first > last {
+            return None;
+        }
+        for r in first..=last {
+            regs |= 1 << r;
+        }
     }
-    Some(n)
+    Some(((regs & 0xFF).count_ones(), (regs >> 8).count_ones()))
 }
 
-/// Timing for one instruction. `size` is the suffix without the dot
-/// (empty when omitted). `None` when the instruction or an operand form has
-/// no 68000 timing to report.
-pub fn instruction_timing(mnemonic: &str, size: &str, operands: &[String]) -> Option<Timing> {
+/// Number of registers in a static FMOVEM list such as `fp0-fp3/fp7`.
+fn fp_register_count(list: &str) -> Option<u32> {
+    let index = |r: &str| match r.strip_prefix("fp")?.as_bytes() {
+        [d @ b'0'..=b'7'] => Some(d - b'0'),
+        _ => None,
+    };
+    let mut regs = 0u8;
+    for part in list.split('/') {
+        let (first, last) = match part.split_once('-') {
+            Some((a, b)) => (index(a)?, index(b)?),
+            None => (index(part)?, index(part)?),
+        };
+        for r in first..=last {
+            regs |= 1 << r;
+        }
+    }
+    Some(regs.count_ones())
+}
+
+/// Timing for one instruction on `cpu`. `size` is the suffix without the
+/// dot (empty when omitted). `None` when the manual of that model has no
+/// time for the instruction or an operand form.
+pub fn instruction_timing(
+    cpu: MinCpu,
+    mnemonic: &str,
+    size: &str,
+    operands: &[String],
+) -> Option<Timing> {
+    if cpu == MinCpu::Mc68000 {
+        return mc68000(mnemonic, size, operands);
+    }
+    let m = mnemonic.to_ascii_lowercase();
+    let size = size.to_ascii_lowercase();
+    let insn = Insn {
+        m: &m,
+        size: &size,
+        ops: operands
+            .iter()
+            .map(|o| {
+                let o: String = o.chars().filter(|c| !c.is_whitespace()).collect();
+                o.to_ascii_lowercase()
+            })
+            .collect(),
+    };
+    match cpu {
+        MinCpu::Mc68000 => None,
+        MinCpu::Mc68010 => mc68010::timing(&insn).or_else(|| {
+            // The rest takes as long as on the 68000.
+            let same = !mc68010::is_different(&m);
+            same.then(|| mc68000(mnemonic, &size, operands)).flatten()
+        }),
+        MinCpu::Mc68020 => mc68020::timing(&insn, mc68020::Model::Mc68020),
+        MinCpu::Mc68030 => mc68020::timing(&insn, mc68020::Model::Mc68030),
+        MinCpu::Mc68040 => mc68040::timing(&insn),
+        MinCpu::Mc68060 => mc68060::timing(&insn),
+    }
+}
+
+fn mc68000(mnemonic: &str, size: &str, operands: &[String]) -> Option<Timing> {
     let m = mnemonic.to_ascii_lowercase();
     let size = size.to_ascii_lowercase();
     let long = size == "l";
@@ -485,9 +590,9 @@ fn immediate(m: &str, long: bool, dst: Ea) -> Option<Timing> {
         ("cmpi", Ea::Dn, true) => 14,
         ("cmpi", mem, false) => 8 + mem.calc(false),
         ("cmpi", mem, true) => 12 + mem.calc(true),
-        // Table 8-5 lists ANDI.L #,Dn at 14(3/0), two less than
-        // ADDI/SUBI/ORI/EORI.L.
-        ("andi", Ea::Dn, true) => 14,
+        // ANDI.L #,Dn included: later editions print 14(3/0) for it alone,
+        // the April 1983 one (table 7-7) 16(3/0) as for ADDI/SUBI/ORI/EORI
+        // and for AND.L #,Dn.
         (_, Ea::Dn, false) => 8,
         (_, Ea::Dn, true) => 16,
         (_, Ea::An, _) => return None,
@@ -529,6 +634,50 @@ fn is_dbcc(m: &str) -> bool {
             .is_some_and(|c| CONDITIONS.contains(&c) || c == "hs" || c == "lo")
 }
 
+fn is_condition(c: &str) -> bool {
+    CONDITIONS.contains(&c) || c == "hs" || c == "lo"
+}
+
+/// `true` when `m` is `prefix` followed by an FPU condition.
+pub fn is_fp_condition(m: &str, prefix: &str) -> bool {
+    m.strip_prefix(prefix).is_some_and(|c| {
+        matches!(
+            c,
+            "f" | "eq"
+                | "ogt"
+                | "oge"
+                | "olt"
+                | "ole"
+                | "ogl"
+                | "or"
+                | "un"
+                | "ueq"
+                | "ugt"
+                | "uge"
+                | "ult"
+                | "ule"
+                | "ne"
+                | "t"
+                | "sf"
+                | "seq"
+                | "gt"
+                | "ge"
+                | "lt"
+                | "le"
+                | "gl"
+                | "gle"
+                | "ngle"
+                | "ngl"
+                | "nle"
+                | "nlt"
+                | "nge"
+                | "ngt"
+                | "sne"
+                | "st"
+        )
+    })
+}
+
 fn is_scc(m: &str) -> bool {
     m.strip_prefix('s')
         .is_some_and(|c| CONDITIONS.contains(&c) || c == "hs" || c == "lo")
@@ -539,9 +688,12 @@ mod tests {
     use super::*;
 
     fn t(line: &str) -> Timing {
+        on(MinCpu::Mc68000, line).unwrap_or_else(|| panic!("no timing: {line}"))
+    }
+
+    fn on(cpu: MinCpu, line: &str) -> Option<Timing> {
         let (_, mnemonic, size, operands) = crate::tokens::split_line(line);
-        instruction_timing(&mnemonic, &size, &operands)
-            .unwrap_or_else(|| panic!("no timing: {line}"))
+        instruction_timing(cpu, &mnemonic, &size, &operands)
     }
 
     fn c(line: &str) -> u32 {
@@ -628,7 +780,7 @@ mod tests {
         assert_eq!(c(" addq.w #1,a0"), 8);
         assert_eq!(c(" subq.l #1,(a0)+"), 20);
         assert_eq!(c(" andi.w #$ff,sr"), 20);
-        assert_eq!(c(" andi.l #1,d0"), 14);
+        assert_eq!(c(" andi.l #1,d0"), 16);
         assert_eq!(c(" tas (a0)"), 18);
         assert_eq!(c(" tas d0"), 4);
         assert_eq!(c(" ori.l #1,d0"), 16);
@@ -672,10 +824,203 @@ mod tests {
         assert_eq!(t(" divs.w #3,d0").label, "≤162");
     }
 
+    fn labels(cpu: MinCpu, expected: &[(&str, &str)]) {
+        for (line, label) in expected {
+            let timing = on(cpu, line);
+            assert_eq!(
+                timing.as_ref().map_or("-", |t| t.label.as_str()),
+                *label,
+                "{} {line}: {timing:?}",
+                cpu.name()
+            );
+        }
+    }
+
+    /// Values from section 9 of the M68000 user's manual.
+    #[test]
+    fn mc68010_differences() {
+        labels(
+            MinCpu::Mc68010,
+            &[
+                (" move.w d0,(a0)", "8"),
+                (" move.l d0,-(a0)", "14"),
+                (" move.l d0,d1", "4"),
+                (" add.l d0,d1", "6"),
+                (" add.w (a0),d1", "8"),
+                (" addi.l #1,d0", "14"),
+                (" cmpi.l #1,d0", "12"),
+                (" andi.w #1,sr", "16"),
+                (" clr.w (a0)", "8"),
+                (" clr.l $12345", "20"),
+                (" clr.l d0", "6"),
+                (" st (a0)", "10"),
+                (" sne d0", "4"),
+                (" move.w sr,(a0)+", "12"),
+                (" move.w ccr,d0", "4"),
+                (" mulu.w d1,d0", "≤42"),
+                (" divs.w (a0),d0", "≤126"),
+                (" bclr d1,(a0)", "14"),
+                (" bne.s x", "10/6"),
+                (" bne.w x", "10"),
+                (" dbf d0,x", "10/16"),
+                (" movec d0,vbr", "10"),
+                (" moves.w d0,(a0)", "18"),
+                (" rte", "24"),
+                (" rtd #4", "16"),
+                (" trap #0", "38"),
+                (" abcd -(a0),-(a1)", "18"),
+                (" rts", "16"),
+                (" move.l ([a0]),d0", "-"),
+            ],
+        );
+    }
+
+    /// The manual's own worked examples (section 8.2) and single entries.
+    #[test]
+    fn mc68020_cache_case() {
+        labels(
+            MinCpu::Mc68020,
+            &[
+                (" mulu.l d7,d1:d2", "≤45"),
+                (" divs.l #$10000,d3:d4", "≤96"),
+                (" move.l d4,(a1)+", "4"),
+                (" add.l d4,d5", "2"),
+                (" move.l (a1),-(a2)", "7"),
+                (" move.l #1,4(a0)", "9"),
+                (" move.l #1,4(a0,d0.w)", "9"),
+                (" move.w ([4,a1],d2.w,8),([4,a0],d3.w,8)", "30"),
+                (" addi.w #1,(a0)", "8"),
+                (" bfclr $6000.w{0:8}", "20"),
+                (" bftst (a0){d0:8}", "13/17"),
+                (" bne.s x", "6/4"),
+                (" bne.w x", "6"),
+                (" jsr -198(a6)", "9"),
+                (" movem.l d0-d7,-(sp)", "30"),
+                (" movem.l (sp)+,d0-d7", "44"),
+                (" ror.l d1,d0", "8"),
+                (" trapcc", "4/25"),
+                (" callm #0,(a0)", "34/54"),
+                (" pflusha", "-"),
+            ],
+        );
+        let detail = on(MinCpu::Mc68020, " move.l (a1),-(a2)").unwrap().detail;
+        assert_eq!(detail, "7 cycles from the cache, 6 at best, 9 at worst");
+    }
+
+    /// Among them the instructions of the example in section 11.4, without
+    /// its wait states.
+    #[test]
+    fn mc68030_cache_case() {
+        labels(
+            MinCpu::Mc68030,
+            &[
+                (" add.l d1,([$30,a4])", "13"),
+                (" bfclr ($20,a5){1:5}", "18"),
+                (" bftst ($10,a3,d3.w){31:31}", "20"),
+                (" movem.l ([a1,d1.w]),a1-a4", "36"),
+                (" movem.l d0-d7,-(sp)", "22"),
+                (" move.l d0,(a0)+", "3"),
+                (" move.l (a0)+,(a1)+", "7"),
+                (" adda.w d0,a0", "4"),
+                (" lsr.l d1,d0", "6/8"),
+                (" movec d0,cacr", "12"),
+                (" movec d0,vbr", "6"),
+                (" pmove (a0),tc", "18/42"),
+                (" pflusha", "12"),
+                (" ptestr #1,(a0),#0", "26"),
+                (" callm #0,(a0)", "-"),
+            ],
+        );
+    }
+
+    /// The overall times of the MC68881 user's manual, section 8.5.1.
+    #[test]
+    fn coprocessor_times() {
+        for cpu in [MinCpu::Mc68020, MinCpu::Mc68030] {
+            labels(
+                cpu,
+                &[
+                    (" fadd.x fp0,fp1", "51"),
+                    (" fadd.d (a0),fp1", "80"),
+                    (" fabs.l (a0),fp1", "64"),
+                    (" fmul.l d0,fp1", "95"),
+                    (" fmove.x fp0,-(sp)", "78"),
+                    (" fmove.l fp0,d0", "98"),
+                    (" fmove.l fpcr,d0", "31"),
+                    (" fmovem.x fp0-fp7,-(sp)", "243"),
+                    (" fsincos.x fp0,fp1:fp2", "451"),
+                    (" fbne.w x", "20/18"),
+                    (" fnop", "18"),
+                ],
+            );
+        }
+    }
+
+    /// Section 10 of the M68040 user's manual.
+    #[test]
+    fn mc68040_stage_times() {
+        labels(
+            MinCpu::Mc68040,
+            &[
+                (" lea $24(pc),a1", "4"),
+                (" abcd d0,d1", "3"),
+                (" move.l (a0)+,(a1)+", "2"),
+                (" move.l d0,(a0)+", "1"),
+                (" move.w 4(pc,d0.w),d1", "5"),
+                (" movea.w (a0),a1", "2"),
+                (" add.l (label.w,pc,d0.w),d1", "8"),
+                (" muls.w d0,d1", "16"),
+                (" muls.l d0,d1", "20"),
+                (" lsl.l d1,d0", "3"),
+                (" movem.l d0-d7/a0-a6,-(sp)", "17"),
+                (" bne.s x", "2/3"),
+                (" fadd.x fp0,fp1", "3"),
+                (" fdiv.d (a0),fp1", "38"),
+                (" fsin.x fp0", "-"),
+                (" cmp2.w (a0),d0", "13"),
+                (" pmove (a0),tc", "-"),
+            ],
+        );
+        let detail = on(MinCpu::Mc68040, " lea $24(pc),a1").unwrap().detail;
+        assert_eq!(detail, "4 cycles (ea calculate 4, execute 3L+1)");
+    }
+
+    /// Section 10 of the M68060 user's manual.
+    #[test]
+    fn mc68060_times() {
+        labels(
+            MinCpu::Mc68060,
+            &[
+                (" move.l (a0),d0", "1"),
+                (" move.l (a0)+,(a1)+", "2"),
+                (" move.l #1,(a0)", "1"),
+                (" move.l #1,4(a0)", "2"),
+                (" move.w ([4,a0],d1.w),d0", "4"),
+                (" adda.l (a0)+,a0", "2"),
+                (" muls.l $1234,d1", "3"),
+                (" muls.l d0,d1:d2", "-"),
+                (" divu.l d0,d1", "38"),
+                (" bfextu (a0){d0:d1},d2", "6/8"),
+                (" movem.l $1234,d0-d7", "9"),
+                (" bne.s x", "0-7"),
+                (" jsr -198(a6)", "5"),
+                (" rts", "7"),
+                (" fadd.x fp0,fp1", "3"),
+                (" fdiv.l d0,fp1", "39"),
+                (" fsin.x fp0", "-"),
+                (" movep.w d0,4(a0)", "-"),
+                (" pflusha", "33"),
+            ],
+        );
+    }
+
     #[test]
     fn no_timing_for_unknown_forms() {
         let (_, m, s, ops) = crate::tokens::split_line(" move.l ([4,a0],d0*4),d1");
-        assert_eq!(instruction_timing(&m, &s, &ops), None);
-        assert_eq!(instruction_timing("dc", "w", &["1".into()]), None);
+        assert_eq!(instruction_timing(MinCpu::Mc68000, &m, &s, &ops), None);
+        for cpu in crate::cpu_gate::KNOWN_CPUS {
+            let cpu = MinCpu::from_name(cpu).unwrap();
+            assert_eq!(instruction_timing(cpu, "dc", "w", &["1".into()]), None);
+        }
     }
 }

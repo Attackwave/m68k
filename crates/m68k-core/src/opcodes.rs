@@ -87,6 +87,8 @@ pub enum ParserType {
     Movep,
     Bitfield,
     Pmove,
+    /// PBcc/PScc/PDBcc/PTRAPcc (68851), told apart by the opword.
+    PmmuCond,
     PflushFamily040,
     /// PLPAR/PLPAW (68060): single `(An)` operand, direction in bit 6.
     Plpa,
@@ -864,7 +866,53 @@ pub fn opcode_patterns() -> &'static [OpcodePattern] {
             fixed_size: None,
         },
         OpcodePattern {
-            // PMOVE/PFLUSH/PFLUSHA/PTESTR/PTESTW (68030+ MMU): all share
+            // PDBcc Dn,label (68851). Before PScc, whose range holds it.
+            mask: 0xFFF8,
+            value: 0xF048,
+            mnemonic: "PDBcc",
+            src_ea: 0,
+            dst_ea: 0,
+            cpu: "68020",
+            parser: ParserType::PmmuCond,
+            fixed_size: None,
+        },
+        OpcodePattern {
+            // PTRAPcc (68851): 2 = word operand, 3 = long operand, 4 = none.
+            // Before PScc for the same reason.
+            mask: 0xFFF8,
+            value: 0xF078,
+            mnemonic: "PTRAPcc",
+            src_ea: 0,
+            dst_ea: 0,
+            cpu: "68020",
+            parser: ParserType::PmmuCond,
+            fixed_size: None,
+        },
+        OpcodePattern {
+            // PScc <ea> (68851), condition in the extension word.
+            mask: 0xFFC0,
+            value: 0xF040,
+            mnemonic: "PScc",
+            src_ea: 0,
+            dst_ea: 0,
+            cpu: "68020",
+            parser: ParserType::PmmuCond,
+            fixed_size: None,
+        },
+        OpcodePattern {
+            // PBcc label (68851), condition in the opword, bit 6 = 32-bit
+            // displacement.
+            mask: 0xFF80,
+            value: 0xF080,
+            mnemonic: "PBcc",
+            src_ea: 0,
+            dst_ea: 0,
+            cpu: "68020",
+            parser: ParserType::PmmuCond,
+            fixed_size: None,
+        },
+        OpcodePattern {
+            // PMOVE/PFLUSH/PFLUSHA/PTESTR/PTESTW (68851, 68030): all share
             // the 0xF000-0xF03F opword range (EA mode/register in bits
             // 5-0); the actual instruction and its operands depend on the
             // extension word's group-prefix field (bits 15-13), which the
@@ -875,7 +923,7 @@ pub fn opcode_patterns() -> &'static [OpcodePattern] {
             mnemonic: "PMMU",
             src_ea: 0,
             dst_ea: 0,
-            cpu: "68030",
+            cpu: "68020",
             parser: ParserType::Pmove,
             fixed_size: None,
         },
@@ -1501,6 +1549,28 @@ pub fn opcode_patterns() -> &'static [OpcodePattern] {
             fixed_size: None,
         },
         OpcodePattern {
+            // 68060 emulator support: stop until the debug port restarts it.
+            mask: 0xFFFF,
+            value: 0x4AC8,
+            mnemonic: "HALT",
+            src_ea: 0,
+            dst_ea: 0,
+            cpu: "68060",
+            parser: ParserType::None,
+            fixed_size: None,
+        },
+        OpcodePattern {
+            // 68060 emulator support: marker on the PST outputs.
+            mask: 0xFFFF,
+            value: 0x4ACC,
+            mnemonic: "PULSE",
+            src_ea: 0,
+            dst_ea: 0,
+            cpu: "68060",
+            parser: ParserType::None,
+            fixed_size: None,
+        },
+        OpcodePattern {
             mask: 0xFFC0,
             value: 0x4AC0,
             mnemonic: "TAS",
@@ -1674,7 +1744,7 @@ pub fn opcode_patterns() -> &'static [OpcodePattern] {
             fixed_size: None,
         },
         OpcodePattern {
-            // PSAVE (0xF100) / PRESTORE (0xF140), 68030+ MMU state
+            // PSAVE (0xF100) / PRESTORE (0xF140), 68851 state
             // save/restore. Must precede the generic FPU cpGEN pattern
             // (0xF200/0xFFC0) — different base, but the PMMU group
             // patterns nearby share the 0xF1xx range.
@@ -1683,7 +1753,7 @@ pub fn opcode_patterns() -> &'static [OpcodePattern] {
             mnemonic: "PSAVE",
             src_ea: 0,
             dst_ea: 0,
-            cpu: "68030",
+            cpu: "68020",
             parser: ParserType::PSaveRestore,
             fixed_size: None,
         },
@@ -1810,6 +1880,38 @@ pub fn fpu_arith_mnemonic(code: u16) -> Option<&'static str> {
         .iter()
         .find(|(c, _)| *c == code)
         .map(|(_, n)| *n)
+}
+
+/// The 68851's condition suffixes, in encoding order: the set and clear
+/// state of each PSR bit.
+pub const PMMU_CONDITIONS: [&str; 16] = [
+    "BS", "BC", "LS", "LC", "SS", "SC", "AS", "AC", "WS", "WC", "IS", "IC", "GS", "GC", "CS", "CC",
+];
+
+/// Condition-dependent 68851 instructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PmmuCond {
+    Branch,
+    DecrementBranch,
+    Set,
+    Trap,
+}
+
+/// Split `PBBS`, `PDBCC`, `PSLS`, `PTRAPAC`, ... (upper case, no size) into
+/// the instruction and its condition code.
+pub fn pmmu_conditional(mnemonic: &str) -> Option<(PmmuCond, u16)> {
+    [
+        ("PTRAP", PmmuCond::Trap),
+        ("PDB", PmmuCond::DecrementBranch),
+        ("PB", PmmuCond::Branch),
+        ("PS", PmmuCond::Set),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| {
+        let cc = mnemonic.strip_prefix(prefix)?;
+        let code = PMMU_CONDITIONS.iter().position(|c| *c == cc)?;
+        Some((kind, code as u16))
+    })
 }
 
 /// The 68040's rounding-precision forms (`FSxxx` single, `FDxxx` double),

@@ -26,16 +26,37 @@ fn check_cpu(cpu: &str, min: &str) -> Result<(), AsmError> {
     }
 }
 
-/// The 5-bit FC field of an immediate function code `#fc` (`10XXX`).
+/// The 5-bit FC field of an immediate function code `#fc`: `10XXX`, or
+/// `1DDDD` on the 68851, whose function codes have a DMA bit.
 /// The other encodings are `00000` SFC, `00001` DFC and `01RRR` Dn.
-pub fn fc_immediate(fc: i64) -> Result<u16, AsmError> {
-    match fc {
-        0..=7 => Ok(0b10_000 | fc as u16),
-        _ => Err(AsmError::new(format!("function code {fc} is not 0..7"))),
+pub fn fc_immediate(fc: i64, cpu: &str) -> Result<u16, AsmError> {
+    let max = fc_max(cpu);
+    if (0..=max).contains(&fc) {
+        Ok(0b10_000 | fc as u16)
+    } else {
+        Err(AsmError::new(format!("function code {fc} is not 0..{max}")))
     }
 }
 
-/// A 3-bit MMU field (FC mask, search level), range-checked instead of
+/// Largest function code or function code mask.
+fn fc_max(cpu: &str) -> i64 {
+    if cpu_level(cpu) == cpu_level("68020") {
+        15
+    } else {
+        7
+    }
+}
+
+fn fc_mask(mask: i64, cpu: &str) -> Result<u16, AsmError> {
+    let max = fc_max(cpu);
+    if (0..=max).contains(&mask) {
+        Ok(mask as u16)
+    } else {
+        Err(AsmError::new(format!("PFLUSH mask {mask} is not 0..{max}")))
+    }
+}
+
+/// A 3-bit MMU field (search level), range-checked instead of
 /// masked: `#8` used to become 0.
 fn field3(v: i64, what: &str) -> Result<u16, AsmError> {
     match v {
@@ -44,65 +65,131 @@ fn field3(v: i64, what: &str) -> Result<u16, AsmError> {
     }
 }
 
-/// MMU register code for PMOVE, by control register name: the 6-bit
-/// combination of the extension word's 3-bit group prefix (bits 15-13) and
-/// 3-bit P-Register field (bits 12-10), as a single `bits15-10` value.
-///
-/// Verified against the M68000 Family Programmer's Reference Manual
-/// (section 6, PMOVE instruction formats): SRP/CRP/TC share prefix `010`;
-/// TT0/TT1 share prefix `000`; MMUSR has no P-Register field and uses the
-/// fixed prefix `011` (P-Register bits left at 0).
-fn pmove_reg_code(name: &str) -> Option<u16> {
-    Some(match name.to_uppercase().as_str() {
-        "TC" => 0b010_000,
-        "TT0" => 0b000_010,
-        "TT1" => 0b000_011,
-        "SRP" => 0b010_010,
-        "CRP" => 0b010_011,
-        "MMUSR" => 0b011_000,
-        _ => return None,
+/// An MMU register PMOVE can name: its extension word bits and operand size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MmuReg {
+    ext: u16,
+    size: MmuRegSize,
+    /// First CPU with it; the 68851 counts as part of the 68020.
+    min_cpu: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MmuRegSize {
+    Byte,
+    Word,
+    Long,
+    /// The root pointers: no register and no immediate operand holds one.
+    Quad,
+}
+
+/// The PMOVE register called `name`, as the M68000 PRM (section 6) encodes
+/// them: a 3-bit group and the P-Register field in bits 15-10, and the
+/// breakpoint register number in bits 4-2.
+pub fn mmu_reg(name: &str) -> Option<MmuReg> {
+    use MmuRegSize::*;
+    let upper = name.trim().to_uppercase();
+    let numbered = |prefix: &str| match upper.strip_prefix(prefix)?.as_bytes() {
+        [n @ b'0'..=b'7'] => Some(u16::from(n - b'0') << 2),
+        _ => None,
+    };
+    let (code, num, size) = if let Some(num) = numbered("BAD") {
+        (0b011_100, num, Word)
+    } else if let Some(num) = numbered("BAC") {
+        (0b011_101, num, Word)
+    } else {
+        let (code, size) = match upper.as_str() {
+            "TC" => (0b010_000, Long),
+            "DRP" => (0b010_001, Quad),
+            "SRP" => (0b010_010, Quad),
+            "CRP" => (0b010_011, Quad),
+            "CAL" => (0b010_100, Byte),
+            "VAL" => (0b010_101, Byte),
+            "SCC" => (0b010_110, Byte),
+            "AC" => (0b010_111, Word),
+            // The 68851's name and the 68030's.
+            "PSR" | "MMUSR" => (0b011_000, Word),
+            "PCSR" => (0b011_001, Word),
+            "TT0" => (0b000_010, Long),
+            "TT1" => (0b000_011, Long),
+            _ => return None,
+        };
+        (code, 0, size)
+    };
+    Some(MmuReg {
+        ext: (code << 10) | num,
+        size,
+        min_cpu: if code >> 3 == 0 { "68030" } else { "68020" },
     })
 }
 
-/// Resolve an operand parsed by `parse_operand_text` into a PMOVE MMU register code.
-/// Accepts `Operand::Special(name)` (TT0/TT1/CRP, which don't exist in the MOVEC namespace)
-/// and `Operand::Immediate(movec_code)` (TC/SRP/MMUSR, ambiguous with MOVEC control registers
-/// of the same name, so they arrive pre-resolved to a MOVEC code that must be mapped back).
-fn pmove_reg_code_from_operand(op: &Operand) -> Option<u16> {
-    match op {
-        Operand::Special(name) => pmove_reg_code(name),
-        Operand::Immediate(0x003) => pmove_reg_code("TC"),
-        Operand::Immediate(0x807) => pmove_reg_code("SRP"),
-        Operand::Immediate(0x805) => pmove_reg_code("MMUSR"),
-        _ => None,
-    }
-}
-
-/// Encode `PMOVE <ea>,MMUreg` or `PMOVE MMUreg,<ea>` (68030+).
+/// Encode `PMOVE <ea>,MMUreg` or `PMOVE MMUreg,<ea>`, and `PMOVEFD`
+/// (68030: load a register without flushing the ATC).
 ///
-/// Extension word layout (verified against the M68000 PRM): bits 15-10 =
-/// group prefix + P-Register (see [`pmove_reg_code`]), bit 9 = R/W
-/// (0 = memory-to-register, 1 = register-to-memory), bit 8 = FD, bits 7-0
-/// unused/zero.
+/// Extension word: the register's bits (see [`mmu_reg`]), bit 9 = R/W
+/// (0 = to the MMU register), bit 8 = FD.
 pub fn enc_pmove(
     ea_op: &Operand,
-    reg_op: &Operand,
-    direction_ea_to_reg: bool,
+    mmu: MmuReg,
+    to_mmu: bool,
+    fd: bool,
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_cpu(cpu, "68030")?;
-    let mmu_code = pmove_reg_code_from_operand(reg_op)
-        .ok_or_else(|| AsmError::new("unknown MMU register for PMOVE"))?;
-    let (mode, reg, ext_words) = encode_ea(ea_op, "l", ext_pc, CONTROL_ALT, cpu)?;
-    let rw: u16 = if direction_ea_to_reg { 0 } else { 1 };
-    let ext = (mmu_code << 10) | (rw << 9);
+    check_cpu(cpu, mmu.min_cpu)?;
+    if fd {
+        check_cpu(cpu, "68030")?;
+        let loadable = matches!(mmu.size, MmuRegSize::Long | MmuRegSize::Quad);
+        if !to_mmu || !loadable {
+            return Err(AsmError::new(
+                "PMOVEFD only loads TC, SRP, CRP, TT0 or TT1 (<ea>,MMUreg)",
+            ));
+        }
+    }
+    const PCSR: u16 = 0b011_001 << 10;
+    if to_mmu && mmu.ext == PCSR {
+        return Err(AsmError::new("PCSR is read-only"));
+    }
+    // The 68030 takes control alterable operands only. The 68851 takes what
+    // MOVE would, except that a root pointer fits no register or immediate.
+    let allowed = if cpu_level(cpu) > cpu_level("68020") && mmu.exists_on_68030() {
+        CONTROL_ALT
+    } else {
+        let memory = CONTROL | APOSTINC | APREDEC;
+        let any = match mmu.size {
+            MmuRegSize::Quad => memory,
+            _ => memory | DREG | AREG | IMM,
+        };
+        if to_mmu {
+            any
+        } else {
+            any & !(PCDISP | PCINDEXED | IMM)
+        }
+    };
+    let size = match (mmu.size, ea_op) {
+        // `An` is listed for the byte registers too.
+        (MmuRegSize::Byte, Operand::AddrReg(_)) => "w",
+        (MmuRegSize::Byte, _) => "b",
+        (MmuRegSize::Word, _) => "w",
+        _ => "l",
+    };
+    let (mode, reg, ext_words) = encode_ea(ea_op, size, ext_pc, allowed, cpu)?;
+    let ext = mmu.ext | (u16::from(!to_mmu) << 9) | (u16::from(fd) << 8);
     let mut words = vec![0xF000 | ((mode as u16) << 3) | (reg as u16), ext];
     words.extend(ext_words);
     Ok(words)
 }
 
-/// Encode `PTESTR FC,<ea>,#level[,An]` / `PTESTW FC,<ea>,#level[,An]` (68030+).
+impl MmuReg {
+    fn exists_on_68030(self) -> bool {
+        matches!(
+            self.ext >> 10,
+            0b010_000 | 0b010_010 | 0b010_011 | 0b011_000 | 0b000_010 | 0b000_011
+        )
+    }
+}
+
+/// Encode `PTESTR FC,<ea>,#level[,An]` / `PTESTW FC,<ea>,#level[,An]` (68851, 68030).
 ///
 /// Extension word layout (verified against the M68000 PRM and real
 /// reference output for `ptestr #2,(a0),#3`, `ptestw #2,(a0),#3`, and
@@ -124,7 +211,7 @@ pub fn enc_ptest(
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_cpu(cpu, "68030")?;
+    check_cpu(cpu, "68020")?;
     let (mode, reg, ext_words) = encode_ea(ea_op, "l", ext_pc, CONTROL_ALT, cpu)?;
     let level = field3(level, "PTEST level")?;
     // Level 0 searches only the ATC; there is no descriptor address to
@@ -153,17 +240,21 @@ pub fn enc_ptest(
 /// always supplied), bits 9-8 = 0, bits 7-5 = mask, bits 4-0 = FC field. The
 /// FC field itself is 5 bits: `10XXX` for an immediate function code (`fc`'s
 /// low 3 bits), matching the immediate-FC form of the assembler syntax.
+///
+/// `shared` is `PFLUSHS` (68851), which also flushes shared entries: bit 0
+/// of the mode.
 pub fn enc_pflush(
     fc_field: u16,
     mask: i64,
     ea_op: &Operand,
+    shared: bool,
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_cpu(cpu, "68030")?;
+    check_cpu(cpu, "68020")?;
     let (mode, reg, ext_words) = encode_ea(ea_op, "l", ext_pc, CONTROL_ALT, cpu)?;
-    let mask = field3(mask, "PFLUSH mask")?;
-    let ext = (0b001 << 13) | (0b110 << 10) | (mask << 5) | fc_field;
+    let mask = fc_mask(mask, cpu)?;
+    let ext = (0b001 << 13) | (0b110 << 10) | (u16::from(shared) << 10) | (mask << 5) | fc_field;
     let mut words = vec![0xF000 | ((mode as u16) << 3) | (reg as u16), ext];
     words.extend(ext_words);
     Ok(words)
@@ -180,14 +271,40 @@ pub fn enc_pflush(
 /// Reference encodings: `PFLUSH #0,#0` -> F000 3010,
 /// `PFLUSH #2,#0` -> F000 3012, `PFLUSH #0,#4` -> F000 3090,
 /// `PFLUSH #3,#7` -> F000 30F3.
-pub fn enc_pflush_no_ea(fc_field: u16, mask: i64, cpu: &str) -> Result<Vec<u16>, AsmError> {
-    check_cpu(cpu, "68030")?;
-    let mask = field3(mask, "PFLUSH mask")?;
-    let ext = (0b001 << 13) | (0b100 << 10) | (mask << 5) | fc_field;
+pub fn enc_pflush_no_ea(
+    fc_field: u16,
+    mask: i64,
+    shared: bool,
+    cpu: &str,
+) -> Result<Vec<u16>, AsmError> {
+    check_cpu(cpu, "68020")?;
+    let mask = fc_mask(mask, cpu)?;
+    let ext = (0b001 << 13) | (0b100 << 10) | (u16::from(shared) << 10) | (mask << 5) | fc_field;
     Ok(vec![0xF000, ext])
 }
 
-/// Encode PFLUSHA (68030): flush all ATC entries (mode `001`, no EA/FC/mask).
+/// Encode `PLOADR/PLOADW #fc,<ea>` (68030): load an ATC entry (mode `000`
+/// of the PFLUSH group, bit 9 = read). Verified against GNU as:
+/// `ploadr #1,(a0)` is `F010 2211`.
+pub fn enc_pload(
+    fc_field: u16,
+    ea_op: &Operand,
+    read: bool,
+    ext_pc: u32,
+    cpu: &str,
+) -> Result<Vec<u16>, AsmError> {
+    check_cpu(cpu, "68020")?;
+    let (mode, reg, ext_words) = encode_ea(ea_op, "l", ext_pc, CONTROL_ALT, cpu)?;
+    let ext = (0b001 << 13) | ((read as u16) << 9) | fc_field;
+    let mut words = vec![0xF000 | ((mode as u16) << 3) | (reg as u16), ext];
+    words.extend(ext_words);
+    Ok(words)
+}
+
+/// Encode PFLUSHA: flush all ATC entries. The 68030 form is mode `001` of
+/// its PFLUSH group (no EA/FC/mask); the 68040 and 68060 have an instruction
+/// of their own (opmode `11`, see [`enc_pflushan`]) and take the 68030 one
+/// as an unimplemented F-line instruction.
 ///
 /// verified against reference output: `F000 2400`. The previous
 /// single-word `0xF010` was wrong on two counts — PFLUSHA needs the
@@ -196,7 +313,10 @@ pub fn enc_pflush_no_ea(fc_field: u16, mask: i64, cpu: &str) -> Result<Vec<u16>,
 /// mode/register field's contribution for a `(An)`-style operand, which
 /// PFLUSHA doesn't take).
 pub fn enc_pflusha(cpu: &str) -> Result<Vec<u16>, AsmError> {
-    check_cpu(cpu, "68030")?;
+    check_cpu(cpu, "68020")?;
+    if cpu_level(cpu) >= cpu_level("68040") {
+        return Ok(vec![0xF500 | (0b11 << 3)]);
+    }
     Ok(vec![0xF000, 0b001_001 << 10])
 }
 
@@ -304,16 +424,82 @@ pub fn enc_cpusha(cache: i64, cpu: &str) -> Result<Vec<u16>, AsmError> {
     Ok(vec![enc_cache_op(true, 0b11, cache, 0, cpu)?])
 }
 
-/// Encode `PSAVE <ea>` (68030): save MMU internal state.
+/// Encode `PFLUSHR <ea>` (68851): invalidate the entries of the root
+/// pointer at `<ea>`. Any memory operand but an immediate.
+pub fn enc_pflushr(ea_op: &Operand, ext_pc: u32, cpu: &str) -> Result<Vec<u16>, AsmError> {
+    check_cpu(cpu, "68020")?;
+    let (mode, reg, ext_words) = encode_ea(ea_op, "l", ext_pc, CONTROL | APOSTINC | APREDEC, cpu)?;
+    let mut words = vec![0xF000 | ((mode as u16) << 3) | (reg as u16), 0xA000];
+    words.extend(ext_words);
+    Ok(words)
+}
+
+/// Encode `PVALID VAL,<ea>` (`an` is `None`) or `PVALID An,<ea>` (68851).
+pub fn enc_pvalid(
+    an: Option<u8>,
+    ea_op: &Operand,
+    ext_pc: u32,
+    cpu: &str,
+) -> Result<Vec<u16>, AsmError> {
+    check_cpu(cpu, "68020")?;
+    let (mode, reg, ext_words) = encode_ea(ea_op, "l", ext_pc, CONTROL_ALT, cpu)?;
+    let ext = an.map_or(0x2800, |an| 0x2C00 | an as u16);
+    let mut words = vec![0xF000 | ((mode as u16) << 3) | (reg as u16), ext];
+    words.extend(ext_words);
+    Ok(words)
+}
+
+/// Encode `PBcc target` (68851). 16-bit unless `.L` asks for more.
+pub fn enc_pbcc(
+    cc: u16,
+    target: i64,
+    pc_after_opword: u32,
+    size: Option<&str>,
+) -> Result<Vec<u16>, AsmError> {
+    let disp = target - pc_after_opword as i64;
+    if size == Some("l") {
+        return Ok(vec![0xF0C0 | cc, (disp >> 16) as u16, disp as u16]);
+    }
+    Ok(vec![0xF080 | cc, disp16(disp, "PBcc")?])
+}
+
+/// Encode `PDBcc Dn,target` (68851). Like FDBcc, the displacement counts
+/// from its own word.
+pub fn enc_pdbcc(cc: u16, dn: u8, target: i64, pc_after_ext: u32) -> Result<Vec<u16>, AsmError> {
+    let disp = disp16(target - pc_after_ext as i64, "PDBcc")?;
+    Ok(vec![0xF048 | dn as u16, cc, disp])
+}
+
+fn disp16(disp: i64, what: &str) -> Result<u16, AsmError> {
+    i16::try_from(disp)
+        .map(|d| d as u16)
+        .map_err(|_| AsmError::new(format!("{what} displacement out of range: {disp}")))
+}
+
+/// Encode `PScc <ea>` (68851).
+pub fn enc_pscc(cc: u16, dst: &Operand, ext_pc: u32, cpu: &str) -> Result<Vec<u16>, AsmError> {
+    check_cpu(cpu, "68020")?;
+    let (mode, reg, ext_words) = encode_ea(dst, "b", ext_pc, DATA_ALT, cpu)?;
+    let mut words = vec![0xF040 | ((mode as u16) << 3) | (reg as u16), cc];
+    words.extend(ext_words);
+    Ok(words)
+}
+
+/// Encode `PTRAPcc`, `PTRAPcc.W #data` or `PTRAPcc.L #data` (68851).
+pub fn enc_ptrapcc(cc: u16, imm: Option<(i64, &str)>) -> Vec<u16> {
+    match imm {
+        None => vec![0xF07C, cc],
+        Some((val, "l")) => vec![0xF07B, cc, (val >> 16) as u16, val as u16],
+        Some((val, _)) => vec![0xF07A, cc, val as u16],
+    }
+}
+
+/// Encode `PSAVE <ea>` (68851): save MMU internal state.
 ///
 /// Base opcode 0xF100 (bits 15-6 = `1111000100`), per the M68000 PRM
-/// "PSAVE" instruction format - the previous 0xF080 was off by a full
-/// bit-position shift of the sub-opcode field (couldn't be verified
-/// against real reference encodings, which doesn't support MC68851-specific
-/// instructions; cross-checked digit-by-digit against the PRM's bit
-/// diagram instead).
+/// "PSAVE" instruction format and GNU as.
 pub fn enc_psave(ea_op: &Operand, ext_pc: u32, cpu: &str) -> Result<Vec<u16>, AsmError> {
-    check_cpu(cpu, "68030")?;
+    check_cpu(cpu, "68020")?;
     // Control alterable or predecrement (PRM PSAVE).
     let (mode, reg, ext_words) = encode_ea(ea_op, "b", ext_pc, CONTROL_ALT | APREDEC, cpu)?;
     let mut words = vec![0xF100 | ((mode as u16) << 3) | (reg as u16)];
@@ -321,13 +507,12 @@ pub fn enc_psave(ea_op: &Operand, ext_pc: u32, cpu: &str) -> Result<Vec<u16>, As
     Ok(words)
 }
 
-/// Encode `PRESTORE <ea>` (68030): restore MMU internal state.
+/// Encode `PRESTORE <ea>` (68851): restore MMU internal state.
 ///
 /// Base opcode 0xF140 (bits 15-6 = `1111000101`), per the M68000 PRM
-/// "PRESTORE" instruction format - see `enc_psave`'s doc comment for the
-/// same caveat about verification.
+/// "PRESTORE" instruction format and GNU as.
 pub fn enc_prestore(ea_op: &Operand, ext_pc: u32, cpu: &str) -> Result<Vec<u16>, AsmError> {
-    check_cpu(cpu, "68030")?;
+    check_cpu(cpu, "68020")?;
     // Control or postincrement (PRM PRESTORE).
     let (mode, reg, ext_words) = encode_ea(ea_op, "b", ext_pc, CONTROL | APOSTINC, cpu)?;
     let mut words = vec![0xF140 | ((mode as u16) << 3) | (reg as u16)];
@@ -344,8 +529,7 @@ mod tests {
         // PMOVE TC,(A0) -- TC is the source (register-to-memory, R/W=1).
         // Verified against M68000 PRM: TC=0b010000<<10 | R/W(1)<<9 = 0x4200.
         let dst = Operand::AddrRegIndirect(0);
-        let tc = Operand::Immediate(0x003);
-        let words = enc_pmove(&dst, &tc, false, 0, "68030").unwrap();
+        let words = enc_pmove(&dst, mmu_reg("tc").unwrap(), false, false, 0, "68030").unwrap();
         assert_eq!(words, vec![0xF010, 0x4200]);
     }
 
@@ -354,8 +538,7 @@ mod tests {
         // PMOVE (A0),TC -- TC is the destination (memory-to-register, R/W=0).
         // Verified against M68000 PRM: TC=0b010000<<10 | R/W(0)<<9 = 0x4000.
         let src = Operand::AddrRegIndirect(0);
-        let tc = Operand::Immediate(0x003);
-        let words = enc_pmove(&src, &tc, true, 0, "68030").unwrap();
+        let words = enc_pmove(&src, mmu_reg("tc").unwrap(), true, false, 0, "68030").unwrap();
         assert_eq!(words, vec![0xF010, 0x4000]);
     }
 
@@ -364,20 +547,17 @@ mod tests {
         // PMOVE SRP,(A0) -- verified against M68000 PRM: SRP=0b010010<<10 |
         // R/W(1, register-to-memory)<<9 = 0x4A00.
         let dst = Operand::AddrRegIndirect(0);
-        let srp = Operand::Immediate(0x807);
-        let words = enc_pmove(&dst, &srp, false, 0, "68030").unwrap();
+        let words = enc_pmove(&dst, mmu_reg("srp").unwrap(), false, false, 0, "68030").unwrap();
         assert_eq!(words, vec![0xF010, 0x4A00]);
     }
 
     #[test]
-    fn test_pmove_tt0_via_special_operand() {
-        // TT0 doesn't exist in the MOVEC namespace, so it arrives as
-        // Operand::Special. Verified against M68000 PRM: TT0's group
+    fn test_pmove_tt0() {
+        // Verified against M68000 PRM: TT0's group
         // prefix+P-register is 0b000010, R/W=1 (register-to-memory) ->
         // ext = (0b000010<<10)|(1<<9) = 0x0A00.
         let dst = Operand::AddrRegIndirect(0);
-        let tt0 = Operand::Special("TT0".to_string());
-        let words = enc_pmove(&dst, &tt0, false, 0, "68030").unwrap();
+        let words = enc_pmove(&dst, mmu_reg("tt0").unwrap(), false, false, 0, "68030").unwrap();
         assert_eq!(words, vec![0xF010, 0x0A00]);
     }
 
@@ -386,7 +566,16 @@ mod tests {
         // PTESTR #2,(A0),#3 -- verified against reference output:
         // F010 8E12.
         let dst = Operand::AddrRegIndirect(0);
-        let words = enc_ptest(fc_immediate(2).unwrap(), &dst, 3, None, true, 0, "68030").unwrap();
+        let words = enc_ptest(
+            fc_immediate(2, "68030").unwrap(),
+            &dst,
+            3,
+            None,
+            true,
+            0,
+            "68030",
+        )
+        .unwrap();
         assert_eq!(words, vec![0xF010, 0x8E12]);
     }
 
@@ -395,7 +584,16 @@ mod tests {
         // PTESTW #2,(A0),#3 -- verified against reference output:
         // F010 8C12.
         let dst = Operand::AddrRegIndirect(0);
-        let words = enc_ptest(fc_immediate(2).unwrap(), &dst, 3, None, false, 0, "68030").unwrap();
+        let words = enc_ptest(
+            fc_immediate(2, "68030").unwrap(),
+            &dst,
+            3,
+            None,
+            false,
+            0,
+            "68030",
+        )
+        .unwrap();
         assert_eq!(words, vec![0xF010, 0x8C12]);
     }
 
@@ -404,8 +602,16 @@ mod tests {
         // PTESTR #2,(A0),#3,A1 -- verified against reference encodings
         // output: F010 8F32.
         let dst = Operand::AddrRegIndirect(0);
-        let words =
-            enc_ptest(fc_immediate(2).unwrap(), &dst, 3, Some(1), true, 0, "68030").unwrap();
+        let words = enc_ptest(
+            fc_immediate(2, "68030").unwrap(),
+            &dst,
+            3,
+            Some(1),
+            true,
+            0,
+            "68030",
+        )
+        .unwrap();
         assert_eq!(words, vec![0xF010, 0x8F32]);
     }
 
@@ -414,7 +620,15 @@ mod tests {
         // PFLUSH #2,#3,(A0) -- verified against reference encodings
         // output: F010 3872.
         let dst = Operand::AddrRegIndirect(0);
-        let words = enc_pflush(fc_immediate(2).unwrap(), 3, &dst, 0, "68030").unwrap();
+        let words = enc_pflush(
+            fc_immediate(2, "68030").unwrap(),
+            3,
+            &dst,
+            false,
+            0,
+            "68030",
+        )
+        .unwrap();
         assert_eq!(words, vec![0xF010, 0x3872]);
     }
 
@@ -422,6 +636,8 @@ mod tests {
     fn test_pflusha_matches_reference() {
         // PFLUSHA -- verified against reference output: F000 2400.
         assert_eq!(enc_pflusha("68030").unwrap(), vec![0xF000, 0x2400]);
+        assert_eq!(enc_pflusha("68040").unwrap(), vec![0xF518]);
+        assert_eq!(enc_pflusha("68060").unwrap(), vec![0xF518]);
     }
 
     #[test]
@@ -502,26 +718,32 @@ mod tests {
 
     #[test]
     fn test_psave_reference_bytes() {
-        // Base 0xF100 per PRM bit diagram (not verified against reference encodings - see
-        // enc_psave's doc comment).
         let dst = Operand::AddrRegPreDec(0);
         assert_eq!(enc_psave(&dst, 0, "68030").unwrap(), vec![0xF120]);
     }
 
     #[test]
     fn test_prestore_reference_bytes() {
-        // Base 0xF140 per PRM bit diagram (not verified against reference encodings - see
-        // enc_prestore's doc comment).
         let src = Operand::AddrRegPostInc(0);
         assert_eq!(enc_prestore(&src, 0, "68030").unwrap(), vec![0xF158]);
     }
 
     #[test]
-    fn test_mmu_requires_68030() {
+    fn test_mmu_requires_68020() {
         let a0 = Operand::AddrRegIndirect(0);
-        let tc = Operand::Immediate(0x003);
-        assert!(enc_pmove(&a0, &tc, false, 0, "68020").is_err());
-        assert!(enc_ptest(fc_immediate(0).unwrap(), &a0, 0, None, true, 0, "68020").is_err());
+        assert!(enc_pmove(&a0, mmu_reg("tc").unwrap(), false, false, 0, "68010").is_err());
+        assert!(
+            enc_ptest(
+                fc_immediate(0, "68030").unwrap(),
+                &a0,
+                0,
+                None,
+                true,
+                0,
+                "68010"
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -390,6 +390,7 @@ mod tests {
         let mut sections = SectionManager::new(base);
         for (i, &word) in bytes.iter().enumerate() {
             sections.add_instruction(AssembledInstruction {
+                cpu: None,
                 pc: base + (i as u32) * 2,
                 words: vec![word],
                 line_no: None,

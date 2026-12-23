@@ -46,21 +46,14 @@ impl Backend {
         }
     }
 
-    /// Cycle counts come from the 68000 tables; later CPUs time differently.
-    async fn timing_applies(&self) -> bool {
-        self.config.read().await.cpu == m68k_core::cpu_gate::MinCpu::Mc68000
-    }
-
     /// `m68k/cycleSum`: total cycles of the instructions on a line range,
     /// for a selection readout in the editor.
     pub async fn cycle_sum(&self, params: CycleSumParams) -> Result<Option<CycleSum>> {
-        if !self.timing_applies().await {
-            return Ok(None);
-        }
+        let cpu = self.config.read().await.cpu;
         let docs = self.documents.read().await;
         Ok(docs
             .get(&params.text_document.uri)
-            .map(|doc| cycle_sum(doc, params.start_line, params.end_line)))
+            .map(|doc| cycle_sum(doc, params.start_line, params.end_line, cpu)))
     }
 
     async fn validate_document(&self, uri: &Url) {
@@ -236,9 +229,10 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let pos = params.text_document_position_params.position;
 
+        let cpu = self.config.read().await.cpu;
         let docs = self.documents.read().await;
         if let Some(doc) = docs.get(&uri) {
-            Ok(compute_hover(doc, pos))
+            Ok(compute_hover(doc, pos, cpu))
         } else {
             Ok(None)
         }
@@ -368,12 +362,10 @@ impl LanguageServer for Backend {
     }
 
     async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
-        if !self.timing_applies().await {
-            return Ok(None);
-        }
+        let cpu = self.config.read().await.cpu;
         let docs = self.documents.read().await;
         Ok(docs
             .get(&params.text_document.uri)
-            .map(|doc| compute_inlay_hints(doc, params.range)))
+            .map(|doc| compute_inlay_hints(doc, params.range, cpu)))
     }
 }
