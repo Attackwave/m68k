@@ -385,6 +385,10 @@ previous one, 1 for a step of 254 without a fixup, 0 at the end. Start-up
 code adds the load address to each to run the image anywhere. An address
 in a field narrower than 32 bits, or at an odd offset, is an error.
 
+`.wordsum` emits a longword that receives the checksum of the whole image,
+the fixup table and `--pad` filler included; [`WORDSUM`](#file-checksum-wordsum)
+has the exact definition. All input files together may have one.
+
 Only binary output and the options that apply to a binary image are
 accepted in this mode. `--sym` lists the program's symbols at their
 addresses in the image (labels other than GCC's `.L…`, commons and the
@@ -437,6 +441,33 @@ directory is used with `-I` as before.
 | `recurses sym,n` | Declare a routine re-entered at most n times while active (stack analysis) |
 | `rept <count>` / `endm` | Repeat block |
 | `section <name>` | Define named sections |
+| `wordsum` | Emit a longword that receives the checksum of the whole output file (see below) |
+
+#### File checksum (`WORDSUM`)
+
+`WORDSUM` (alone on its line, may have a label; `.wordsum` with `--syntax
+gas`) emits a longword like `dc.l 0` and marks it as the checksum field:
+
+```asm
+Header:   dc.l    $12345678       ; magic
+Checksum: wordsum
+          dc.l    Start
+```
+
+After the final image is complete -- every section, `incbin`,
+`.reloc_table`, `--pad`, anything that changes the file's bytes -- the field
+receives the 32-bit sum (mod 2^32) of the file's big-endian 16-bit words
+from offset 0 to the file's end, the field itself counted as 0. An odd last
+byte counts as the high byte of a word whose low byte is 0.
+
+The field must be at an even offset of the file, and a file has at most one.
+Only binary output takes it. The order with other options is `--pad`,
+`--checksum`, `WORDSUM`: the sum covers the file as it stands after the other
+checksum was written, and the other checksum counts the field as 0. If both
+would write the same bytes, that is an error. The Mega Drive checksum covers
+everything from `$200` on, so a `WORDSUM` field used together with it belongs
+below that offset: further up, filling the field invalidates the cartridge
+checksum. The listing shows the final value.
 
 ### Library usage
 

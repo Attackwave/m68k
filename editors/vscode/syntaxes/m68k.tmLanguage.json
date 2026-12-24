@@ -9,7 +9,7 @@
     { "name": "entity.name.label.m68k", "match": "^[A-Za-z_.@][\\w.@$]*:{0,2}" },
     {
       "name": "keyword.control.directive.m68k",
-      "match": "(?i)\\b(org|section|dc|dcb|ds|equ|set|even|align|cnop|include|incbin|incdir|macro|endm|rept|endr|if|ifd|ifnd|ifeq|ifne|else|endif|endc|rs|rsreset|rsset|so|opt|end|fail|xdef|xref|public|code|data|bss|code_c|data_c|bss_c)(\\.[bwlsdxpq])?\\b"
+      "match": "(?i)\\b(org|section|dc|dcb|ds|equ|set|even|align|cnop|wordsum|include|incbin|incdir|macro|endm|rept|endr|if|ifd|ifnd|ifeq|ifne|else|endif|endc|rs|rsreset|rsset|so|opt|end|fail|xdef|xref|public|code|data|bss|code_c|data_c|bss_c)(\\.[bwlsdxpq])?\\b"
     },
     {
       "match": "^\\s+([A-Za-z][\\w]*)(\\.[bwlsdxpq])?\\b",

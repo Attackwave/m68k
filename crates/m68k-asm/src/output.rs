@@ -955,6 +955,37 @@ pub fn apply_megadrive_checksum(rom: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The 32-bit sum (modulo 2^32) of the big-endian 16-bit words of `file`.
+/// An odd last byte counts as the high byte of a word whose low byte is 0.
+pub fn word_sum(file: &[u8]) -> u32 {
+    file.chunks(2)
+        .map(|w| u32::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)])))
+        .fold(0, u32::wrapping_add)
+}
+
+/// Writes the [`word_sum`] of `file` into the longword at `offset`, itself
+/// counted as 0, and returns it. Every other byte must be final.
+pub fn apply_word_sum(file: &mut [u8], offset: usize) -> Result<u32, String> {
+    if !offset.is_multiple_of(2) {
+        return Err(format!(
+            "the checksum field is at the odd offset ${offset:X}"
+        ));
+    }
+    let len = file.len();
+    let field = |file: &mut [u8], value: u32| {
+        let end = offset.checked_add(4)?;
+        file.get_mut(offset..end)?
+            .copy_from_slice(&value.to_be_bytes());
+        Some(())
+    };
+    let outside =
+        || format!("the checksum field at ${offset:X} is outside the file of {len} bytes");
+    field(file, 0).ok_or_else(outside)?;
+    let sum = word_sum(file);
+    field(file, sum).ok_or_else(outside)?;
+    Ok(sum)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1316,6 +1347,20 @@ mod rom_tests {
         assert_eq!(next_power_of_two(0), 1);
         assert_eq!(next_power_of_two(0x8_0001), 0x10_0000);
         assert_eq!(next_power_of_two(0x8_0000), 0x8_0000);
+    }
+
+    #[test]
+    fn word_sum_wraps_and_pads_an_odd_byte() {
+        assert_eq!(word_sum(&[]), 0);
+        assert_eq!(word_sum(&[0xFF, 0xFF, 0x00, 0x01, 0x12]), 0x1_0000 + 0x1200);
+        // The field's old content does not count.
+        let mut file = [0x00, 0x05, 0xAA, 0xAA, 0xAA, 0xAA, 0x01];
+        assert_eq!(apply_word_sum(&mut file, 2), Ok(0x105));
+        assert_eq!(file, [0, 5, 0, 0, 1, 5, 1]);
+        assert_eq!(apply_word_sum(&mut file, 2), Ok(0x105));
+        assert!(apply_word_sum(&mut file, 1).is_err());
+        assert!(apply_word_sum(&mut file, 4).is_err());
+        assert!(apply_word_sum(&mut file, usize::MAX - 1).is_err());
     }
 
     #[test]

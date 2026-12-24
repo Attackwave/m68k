@@ -237,7 +237,10 @@ fn split_line_as(line: &str, mode: Operands) -> (Option<String>, String, String,
             // `SAVE REG D0-D3` (label + directive) apart from `BEQ REG`
             // (branch to a label called REG).
             let is_reg_directive = mnem == "reg" && rest_parts.len() == 2;
-            if is_directive(&mnem) || is_reg_directive {
+            // `WORDSUM` is as plausible a symbol: a macro call naming one is
+            // indented, a label is not.
+            let is_wordsum = mnem == "wordsum" && starts_in_column_1;
+            if is_directive(&mnem) || is_reg_directive || is_wordsum {
                 return parse_rest_with_label(rest, Some(parts[0].to_string()), mode);
             }
         }

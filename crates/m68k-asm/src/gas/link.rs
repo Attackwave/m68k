@@ -214,6 +214,19 @@ impl Linker {
         });
     }
 
+    /// Every item `wanted` picks: section, index in it and line.
+    fn items_where(&self, wanted: impl Fn(&Item) -> bool) -> Vec<(usize, usize, usize)> {
+        let mut found = Vec::new();
+        for (si, sec) in self.secs.iter().enumerate() {
+            for (ii, (item, line)) in sec.model.items.iter().enumerate() {
+                if wanted(item) {
+                    found.push((si, ii, *line));
+                }
+            }
+        }
+        found
+    }
+
     fn lookup(&self, file: usize, name: &str) -> Result<SymId, String> {
         self.locals[file]
             .get(name)
@@ -406,6 +419,7 @@ impl Linker {
                     Item::Data { width, .. } => (Form::Fixed, u32::from(*width)),
                     Item::Align { .. } => (Form::Align, 0),
                     Item::RelocTable => (Form::Table, 0),
+                    Item::WordSum => (Form::Fixed, 4),
                     Item::WordStub(words) => {
                         let idx = self.new_stub(si, ii, words);
                         (Form::Stub(idx), 0)
@@ -1448,6 +1462,7 @@ impl Linker {
             (Item::Bytes(b), _) => b.clone(),
             (Item::Zero(n), _) => vec![0; *n as usize],
             (Item::RelocTable, _) => table.to_vec(),
+            (Item::WordSum, _) => vec![0; 4],
             (Item::WordStub(_), Form::Stub(idx)) => {
                 let stub = &self.stubs[idx];
                 if stub.size() == 0 {
@@ -1918,23 +1933,20 @@ pub fn link(files: Vec<FileModel>, cpu: &str, origin: u32) -> Result<GasImage, V
         return Err(l.errors);
     }
 
-    let table_item = l
-        .secs
-        .iter()
-        .enumerate()
-        .flat_map(|(si, s)| {
-            s.model
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, i)| matches!(i.0, Item::RelocTable))
-                .map(move |(ii, i)| (si, ii, i.1))
-        })
-        .collect::<Vec<_>>();
+    let table_item = l.items_where(|i| matches!(i, Item::RelocTable));
     if table_item.len() > 1 {
         let (si, _, line) = table_item[1];
         let file = l.secs[si].file;
         l.error(file, line, "only one .reloc_table");
+        return Err(l.errors);
+    }
+    let sum_item = l.items_where(|i| matches!(i, Item::WordSum));
+    if let [(first, _, first_line), (si, _, line), ..] = sum_item[..] {
+        let place = &l.files[l.secs[first].file].name;
+        let message =
+            format!("only one .wordsum per output file, the first is at {place}:{first_line}");
+        let file = l.secs[si].file;
+        l.error(file, line, message);
         return Err(l.errors);
     }
     let table_at = table_item.first().map(|&(si, ii, _)| (si, ii));
@@ -1945,7 +1957,7 @@ pub fn link(files: Vec<FileModel>, cpu: &str, origin: u32) -> Result<GasImage, V
             l.secs[si].sizes[ii] = table.len() as u32;
             l.offsets(si);
         }
-        let (image, locs) = l.encode_image(origin, &table);
+        let (mut image, locs) = l.encode_image(origin, &table);
         if !l.errors.is_empty() {
             l.errors
                 .sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
@@ -2035,9 +2047,21 @@ pub fn link(files: Vec<FileModel>, cpu: &str, origin: u32) -> Result<GasImage, V
                 continue;
             }
         }
+        // Last: the table and everything else is in place.
+        let mut wordsum = None;
+        if let Some(&(si, ii, line)) = sum_item.first() {
+            let at = (layout.base[si] + l.secs[si].offs[ii]).wrapping_sub(origin);
+            if let Err(e) = crate::output::apply_word_sum(&mut image, at as usize) {
+                let file = l.secs[si].file;
+                l.error(file, line, format!(".wordsum: {e}"));
+                return Err(l.errors);
+            }
+            wordsum = Some(at);
+        }
         return Ok(GasImage {
             image,
             fixups,
+            wordsum,
             image_end: layout.linker[0],
             bss_start: layout.linker[1],
             bss_end: layout.linker[2],

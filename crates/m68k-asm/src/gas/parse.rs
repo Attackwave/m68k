@@ -57,6 +57,8 @@ pub enum Item {
     },
     Insn(Insn),
     RelocTable,
+    /// The longword that receives the image's checksum.
+    WordSum,
     /// Where GNU as may put long jumps for the `.word a-b` items listed
     /// (section and item index in this file) that do not fit 16 bits: at
     /// the first label after them. Empty unless one overflows.
@@ -792,16 +794,21 @@ impl FileParser {
                     self.push(Item::Bytes(vec![fill as u8; n as usize]), line)?;
                 }
             }
-            ".reloc_table" => {
+            ".reloc_table" | ".wordsum" => {
                 if !a.is_empty() {
-                    return Err(".reloc_table takes no arguments".into());
+                    return Err(format!("{name} takes no arguments"));
                 }
                 if self.section().class == Class::Bss {
-                    return Err(
-                        ".reloc_table must be in a section that is stored in the image".into(),
-                    );
+                    return Err(format!(
+                        "{name} must be in a section that is stored in the image"
+                    ));
                 }
-                self.push(Item::RelocTable, line)?;
+                let item = if name == ".wordsum" {
+                    Item::WordSum
+                } else {
+                    Item::RelocTable
+                };
+                self.push(item, line)?;
             }
             _ => return Err(format!("unsupported directive '{name}'")),
         }
