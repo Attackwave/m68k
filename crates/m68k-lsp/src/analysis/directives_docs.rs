@@ -83,6 +83,13 @@ pub static DIRECTIVES: &[DirectiveDoc] = &[
         example: "    CNOP 0,4            ; Align to longword boundary with NOP padding",
     },
     DirectiveDoc {
+        name: "wordsum",
+        title: "File Checksum Field",
+        summary: "Emits a longword that receives the 32-bit sum (mod 2^32) of the finished file's big-endian 16-bit words, the field itself counted as 0. One per file, at an even offset, binary output only.",
+        syntax: &["[<label>] WORDSUM"],
+        example: "Header:   DC.L    $12345678   ; magic\nChecksum: WORDSUM             ; sum of the whole file",
+    },
+    DirectiveDoc {
         name: "equ",
         title: "Equate Constant Symbol",
         summary: "Defines a permanent symbolic constant evaluated at assembly time. Alternatively written as `NAME = <expr>`.",

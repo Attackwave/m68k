@@ -23,6 +23,9 @@
 //! longword (0: none), then one byte per further fixup with the distance
 //! to it, 1 for a step of 254 without a fixup, and 0 at the end.
 //!
+//! `.wordsum` emits the longword that receives the checksum of the whole
+//! image, table included ([`crate::output::word_sum`]).
+//!
 //! Symbols are local to their file unless `.globl`; a name a file uses
 //! but does not define refers to the global one.
 //!
@@ -60,6 +63,10 @@ pub struct GasImage {
     pub image: Vec<u8>,
     /// Offsets in the image of every longword holding an image address.
     pub fixups: Vec<u32>,
+    /// Offset in the image of the `.wordsum` field. It holds the sum of
+    /// `image`; whoever changes the image (padding) has to write it again
+    /// with [`crate::output::apply_word_sum`].
+    pub wordsum: Option<u32>,
     pub image_end: u32,
     pub bss_start: u32,
     pub bss_end: u32,

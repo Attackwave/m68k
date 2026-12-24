@@ -2046,6 +2046,7 @@ fn is_directive_name(name: &str) -> bool {
             | "title"
             | "noreturn"
             | "recurses"
+            | "wordsum"
     )
 }
 
@@ -2218,6 +2219,8 @@ pub struct Assembler {
     /// Address of the first byte pass 2 emitted or reserved; see
     /// [`Self::image_start`].
     image_start: Option<u32>,
+    /// Address and line of the `WORDSUM` field pass 2 emitted.
+    wordsum: Option<(u32, usize)>,
     /// Branch info for relaxation.
     pub branches: Vec<BranchInfo>,
     /// CPU target (e.g., "68000", "68010", "68020").
@@ -2436,6 +2439,7 @@ impl Assembler {
             symbols: SymbolTable::new(),
             code: Vec::new(),
             image_start: None,
+            wordsum: None,
             branches: Vec::new(),
             cpu: "68000".to_string(),
             start_cpu: None,
@@ -2771,6 +2775,40 @@ impl Assembler {
         self.image_start
     }
 
+    /// Address and line (of the preprocessed text) of the `WORDSUM` field.
+    ///
+    /// [`Self::assemble`] leaves the field 0: its value depends on every
+    /// byte of the finished file, see [`Self::write_wordsum`].
+    pub fn wordsum(&self) -> Option<(u32, usize)> {
+        self.wordsum
+    }
+
+    /// Offset of the `WORDSUM` field in a flat image of the program.
+    pub fn wordsum_offset(&self) -> Option<usize> {
+        let (at, _) = self.wordsum?;
+        let (base, _) =
+            crate::output::binary_span(&self.code, Some(self.end_pc()), self.image_start)?;
+        Some((at - base) as usize)
+    }
+
+    /// Fill the `WORDSUM` field, if there is one, in the finished flat
+    /// `image` and in [`Self::code`], from which a listing is made.
+    pub fn write_wordsum(&mut self, image: &mut [u8]) -> Result<(), AsmError> {
+        let (Some((at, line)), Some(offset)) = (self.wordsum, self.wordsum_offset()) else {
+            return Ok(());
+        };
+        let sum = crate::output::apply_word_sum(image, offset)
+            .map_err(|e| AsmError::with_line(format!("WORDSUM: {e}"), line))?;
+        if let Some(field) = self
+            .code
+            .iter_mut()
+            .find(|i| i.pc == at && i.line_no == Some(line))
+        {
+            field.words = vec![(sum >> 16) as u16, sum as u16];
+        }
+        Ok(())
+    }
+
     /// Location counter after the last assembled line.
     ///
     /// Needed to size binary output, since a trailing `DS`/`DCB` only
@@ -2834,10 +2872,14 @@ impl Assembler {
     /// function disagree with the CLI on any source containing byte data.
     pub fn assemble_bytes(&mut self, source: &str) -> Result<Vec<u8>, AsmError> {
         self.assemble(source)?;
-        Ok(
+        let mut bytes =
             crate::output::generate_binary_from(&self.code, Some(self.pc), self.image_start)
-                .map_or_else(Vec::new, |(bytes, _)| bytes),
-        )
+                .map_or_else(Vec::new, |(bytes, _)| bytes);
+        // An image over the size limit is empty here and has no field.
+        if !bytes.is_empty() {
+            self.write_wordsum(&mut bytes)?;
+        }
+        Ok(bytes)
     }
 
     /// Pre-process macros: collect definitions and expand invocations.
@@ -3352,6 +3394,15 @@ impl Assembler {
 
         // Pass 2: Encode instructions with resolved symbols
         self.pass2(&parsed)?;
+        // Offsets are known only once the lowest address is.
+        if let (Some((_, line)), Some(offset)) = (self.wordsum, self.wordsum_offset())
+            && !offset.is_multiple_of(2)
+        {
+            self.errors.error(
+                format!("WORDSUM at the odd offset ${offset:X} of the image: it must be even"),
+                Some(line),
+            );
+        }
 
         // Errors collected without returning one must still fail the run.
         match self.take_last_error() {
@@ -3997,6 +4048,7 @@ impl Assembler {
                 // earlier; DC kept it.)
                 Ok(total)
             }
+            "wordsum" => Ok(4),
             "ds" => {
                 // DS.B/W/L - reserve space. Must match encode_ds exactly:
                 // that function does NOT round up to an even address, so
@@ -4645,6 +4697,7 @@ impl Assembler {
         self.rs_counter = 0;
         self.code.clear();
         self.image_start = None;
+        self.wordsum = None;
         self.instr_infos.clear();
         self.noreturn.clear();
         self.recursion.clear();
@@ -5762,6 +5815,38 @@ impl Assembler {
                 Ok(())
             }
             "dcb" => self.encode_dcb(args, line),
+            "wordsum" => {
+                if !args.is_empty() {
+                    return Err(AsmError::with_line(
+                        "WORDSUM takes no size and no operands",
+                        line.line_no,
+                    ));
+                }
+                if let Some((_, first)) = self.wordsum {
+                    let first = self.locate_diagnostic(Diagnostic::error("", Some(first)));
+                    let at = first.line_no.unwrap_or(0);
+                    let place = if first.filename.is_empty() {
+                        format!("line {at}")
+                    } else {
+                        format!("{}:{at}", first.filename)
+                    };
+                    return Err(AsmError::with_line(
+                        format!("only one WORDSUM per output file, the first is at {place}"),
+                        line.line_no,
+                    ));
+                }
+                self.wordsum = Some((self.pc, line.line_no));
+                self.push_instruction(AssembledInstruction {
+                    cpu: None,
+                    pc: self.pc,
+                    words: vec![0, 0],
+                    line_no: Some(line.line_no),
+                    source: Some(line.raw.clone()),
+                    byte_len: None,
+                });
+                self.pc += 4;
+                Ok(())
+            }
             "end" => Ok(()),
             "fail" => {
                 let msg =

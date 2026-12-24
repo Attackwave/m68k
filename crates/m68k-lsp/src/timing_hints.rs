@@ -147,6 +147,7 @@ fn is_directive(mnemonic: &str) -> bool {
             | "section"
             | "even"
             | "cnop"
+            | "wordsum"
             | "align"
             | "include"
             | "incbin"

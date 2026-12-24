@@ -11,9 +11,9 @@ use m68k_asm::atari_prg_writer::generate_prg;
 use m68k_asm::directives::SectionKind;
 use m68k_asm::ieee695::generate_ieee695_sections;
 use m68k_asm::output::{
-    MAX_IMAGE_SIZE, OutputFormat, apply_megadrive_checksum, binary_span, first_overlap,
-    generate_binary_from, generate_elf_sections, generate_intel_hex, generate_srecord,
-    next_power_of_two, pad_image,
+    MAX_IMAGE_SIZE, MEGADRIVE_CHECKSUM_OFFSET, OutputFormat, apply_megadrive_checksum,
+    apply_word_sum, binary_span, first_overlap, generate_binary_from, generate_elf_sections,
+    generate_intel_hex, generate_srecord, next_power_of_two, pad_image,
 };
 use m68k_core::addressing::InstructionStream;
 use m68k_core::cpu_gate::MinCpu;
@@ -153,8 +153,28 @@ enum ChecksumArg {
 
 /// Pads a binary image and writes its cartridge checksum as `--pad`,
 /// `--fill` and `--checksum` ask. Padding comes first so the checksum
-/// covers the filler the console will read as well.
-fn finish_rom_image(bytes: &mut Vec<u8>, args: &Args) -> Result<(), String> {
+/// covers the filler the console will read as well. The sum of a `WORDSUM`
+/// field at offset `wordsum` is written by the caller, after all of this;
+/// until then the field counts as 0.
+fn finish_rom_image(
+    bytes: &mut Vec<u8>,
+    args: &Args,
+    wordsum: Option<usize>,
+) -> Result<(), String> {
+    if let Some(at) = wordsum {
+        if args.checksum == Some(ChecksumArg::Megadrive)
+            && at < MEGADRIVE_CHECKSUM_OFFSET + 2
+            && MEGADRIVE_CHECKSUM_OFFSET < at + 4
+        {
+            return Err(format!(
+                "--checksum megadrive writes to ${MEGADRIVE_CHECKSUM_OFFSET:X}, \
+                 inside the WORDSUM field at ${at:X}"
+            ));
+        }
+        if let Some(field) = bytes.get_mut(at..at + 4) {
+            field.fill(0);
+        }
+    }
     if let Some(size) = &args.pad {
         let fill = parse_number(&args.fill)
             .ok()
@@ -314,7 +334,7 @@ fn encoded_timing(instr: &AssembledInstruction, cpu: MinCpu, source: &str) -> Op
 /// A mnemonic that is an instruction, as opposed to data or a directive,
 /// so a missing timing is worth counting.
 fn is_timed_instruction(mnemonic: &str) -> bool {
-    !mnemonic.is_empty() && !m68k_core::tokens::is_directive(mnemonic)
+    !mnemonic.is_empty() && mnemonic != "wordsum" && !m68k_core::tokens::is_directive(mnemonic)
 }
 
 /// One line per routine: name, address, depth, balance, then notes.
@@ -428,7 +448,11 @@ fn run_gas(args: &Args) -> Result<(), String> {
         eprintln!("Memory map written -> {}", path.display());
     }
     let mut bytes = image.image;
-    finish_rom_image(&mut bytes, args)?;
+    let wordsum = image.wordsum.map(|at| at as usize);
+    finish_rom_image(&mut bytes, args, wordsum)?;
+    if let Some(at) = wordsum {
+        apply_word_sum(&mut bytes, at).map_err(|e| format!(".wordsum: {e}"))?;
+    }
     write_output(&output_path, &bytes)
 }
 
@@ -565,6 +589,15 @@ fn run(args: Args) -> Result<(), String> {
             }
         }
     }
+    if result.is_ok()
+        && args.format != OutputFormatArg::Binary
+        && let Some((_, line)) = asm.wordsum()
+    {
+        asm.errors.error(
+            "WORDSUM applies to binary output only (-f binary)",
+            Some(line),
+        );
+    }
     for diag in asm.diagnostics() {
         eprintln!("{diag}");
     }
@@ -699,7 +732,8 @@ fn run(args: Args) -> Result<(), String> {
             }
             match generate_binary_from(&asm.code, Some(asm.end_pc()), start) {
                 Some((mut bytes, _base_addr)) => {
-                    finish_rom_image(&mut bytes, &args)?;
+                    finish_rom_image(&mut bytes, &args, asm.wordsum_offset())?;
+                    asm.write_wordsum(&mut bytes).map_err(|e| e.message)?;
                     bytes
                 }
                 None => return Err("no code generated".to_string()),
