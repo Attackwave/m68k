@@ -1,0 +1,3 @@
+__image_end 9df4
+__bss_start 9df4
+__bss_end 9e24

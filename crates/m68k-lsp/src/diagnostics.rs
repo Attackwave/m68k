@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
 
 use m68k_asm::assembler::Assembler;
-use m68k_core::cpu_gate::{MinCpu, min_cpu_for_mnemonic};
+use m68k_core::cpu_gate::{MinCpu, check_cpu_at_least, is_68881_instruction, min_cpu_for_mnemonic};
 use m68k_core::errors::Severity;
 
 use crate::document::Document;
@@ -17,6 +17,9 @@ pub struct LinterConfig {
     pub cpu: MinCpu,
     /// Extra `INCLUDE` search directories (the assembler's `-I`).
     pub include_paths: Vec<PathBuf>,
+    /// Accept 68881/68882 instructions on a 68000/68010 (the assembler's
+    /// `--fpu`).
+    pub fpu: bool,
     /// Program whose assembly gives the diagnostics of every file it
     /// includes. Without it each file is assembled on its own, which
     /// reports the symbols and macros an included file takes from its
@@ -39,6 +42,7 @@ impl Default for LinterConfig {
     fn default() -> Self {
         Self {
             cpu: MinCpu::Mc68000,
+            fpu: false,
             include_paths: Vec::new(),
             main_file: None,
             stack_check: false,
@@ -172,6 +176,7 @@ fn analyze(asm: &mut Assembler, assembled: bool, config: &LinterConfig) {
 fn new_assembler(config: &LinterConfig) -> Assembler {
     let mut asm = Assembler::new(config.origin);
     asm.set_cpu(config.cpu.name());
+    asm.set_fpu(config.fpu);
     asm.set_optimize(config.optimize);
     for dir in &config.include_paths {
         asm.add_include_path(dir.clone());
@@ -219,6 +224,7 @@ fn asm_diagnostic(
 /// register use.
 fn lint_lines(doc: &Document, config: &LinterConfig) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    let (mut cpu, mut fpu) = (config.cpu, config.fpu);
 
     for (line_idx, parsed) in doc.parsed_lines.iter().enumerate() {
         let raw = &parsed.raw;
@@ -228,26 +234,14 @@ fn lint_lines(doc: &Document, config: &LinterConfig) -> Vec<Diagnostic> {
             continue;
         }
 
-        // Check CPU-level requirement for mnemonic
+        // Check CPU-level requirement for mnemonic, under the `MACHINE` and
+        // `FPU` lines above it
+        cpu = crate::timing_hints::cpu_after(parsed, cpu);
+        fpu = crate::timing_hints::fpu_after(parsed, fpu);
         if let Some(req_cpu) = min_cpu_for_mnemonic(&parsed.mnemonic) {
-            let req_level = match req_cpu {
-                MinCpu::Mc68000 => 0,
-                MinCpu::Mc68010 => 1,
-                MinCpu::Mc68020 => 2,
-                MinCpu::Mc68030 => 3,
-                MinCpu::Mc68040 => 4,
-                MinCpu::Mc68060 => 5,
-            };
-            let current_level = match config.cpu {
-                MinCpu::Mc68000 => 0,
-                MinCpu::Mc68010 => 1,
-                MinCpu::Mc68020 => 2,
-                MinCpu::Mc68030 => 3,
-                MinCpu::Mc68040 => 4,
-                MinCpu::Mc68060 => 5,
-            };
-
-            if req_level > current_level {
+            let upper = parsed.mnemonic.to_ascii_uppercase();
+            let coprocessor = is_68881_instruction(&upper);
+            if check_cpu_at_least(cpu.name(), req_cpu).is_err() && !(coprocessor && fpu) {
                 let col_start = raw.to_ascii_lowercase().find(&parsed.mnemonic).unwrap_or(0) as u32;
                 let col_end = col_start + parsed.mnemonic.len() as u32;
 
@@ -268,10 +262,10 @@ fn lint_lines(doc: &Document, config: &LinterConfig) -> Vec<Diagnostic> {
                     )),
                     source: Some("m68k-lsp".to_string()),
                     message: format!(
-                        "Instruction '{}' requires {} or later (target configured for {})",
-                        parsed.mnemonic.to_ascii_uppercase(),
+                        "Instruction '{upper}' requires {} or later{} (target is the {})",
                         req_cpu.name(),
-                        config.cpu.name()
+                        if coprocessor { ", or an FPU" } else { "" },
+                        cpu.name()
                     ),
                     ..Default::default()
                 });
@@ -319,6 +313,26 @@ mod tests {
         assert!(diags[0].message.contains("BOGUS"), "{}", diags[0].message);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The CPU check follows the `MACHINE` and `FPU` lines, and `--fpu`
+    /// admits the 68881's instructions on a 68000 only.
+    #[test]
+    fn cpu_check_follows_the_source() {
+        let check = |src: &str, fpu: bool| {
+            let uri = Url::parse("file:///test.s").unwrap();
+            let config = LinterConfig {
+                fpu,
+                ..LinterConfig::default()
+            };
+            compute_diagnostics(&Document::new(uri, 1, src.to_string()), &config).len()
+        };
+        assert_ne!(check(" fnop\n", false), 0);
+        assert_eq!(check(" fnop\n", true), 0);
+        assert_eq!(check(" fpu 1\n fnop\n", false), 0);
+        assert_ne!(check(" fpu 1\n fpu 0\n fnop\n", false), 0);
+        assert_ne!(check(" fsmove.x fp0,fp1\n", true), 0);
+        assert_eq!(check(" machine 68020\n fnop\n extb.l d0\n", false), 0);
     }
 
     /// The analyses are off by default and, switched on, file their

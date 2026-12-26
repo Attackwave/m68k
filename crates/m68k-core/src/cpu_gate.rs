@@ -118,9 +118,9 @@ pub fn min_cpu_for_mnemonic(mnemonic: &str) -> Option<MinCpu> {
         | "TRAPLT" | "TRAPMI" | "TRAPNE" | "TRAPPL" | "TRAPT" | "TRAPVC" | "TRAPVS" | "MULU.L"
         | "MULS.L" | "DIVSL" | "DIVUL" => MinCpu::Mc68020,
 
-        // FPU instructions (68881/68882, or on-chip from 68040 on with the
-        // model treating FPU as available from 68020 upward — this tool
-        // doesn't model a separate "has coprocessor" flag).
+        // FPU instructions (68881/68882, or on-chip from the 68040 on): the
+        // FPU counts as present from the 68020 upward. An earlier CPU has it
+        // only when the target says so, see `check_mnemonic_cpu`.
         // The rounding-precision forms (FSMOVE, FDADD, ...) are the
         // 68040's own; the 68881/68882 have no such opmodes.
         m if crate::opcodes::fpu_short_code(m).is_some() => MinCpu::Mc68040,
@@ -143,6 +143,13 @@ pub fn min_cpu_for_mnemonic(mnemonic: &str) -> Option<MinCpu> {
 
         _ => return None,
     })
+}
+
+/// Whether `m` (upper case, no size suffix) is an instruction of the
+/// 68881/68882; the 68040's rounding-precision forms (`FSMOVE`, `FDADD`,
+/// ...) are not.
+pub fn is_68881_instruction(m: &str) -> bool {
+    is_fpu_mnemonic(m) && crate::opcodes::fpu_short_code(m).is_none()
 }
 
 /// FPU mnemonics all require 68020+ (coprocessor interface introduced then).
@@ -181,18 +188,28 @@ pub fn check_cpu_at_least(cpu: &str, min: MinCpu) -> Result<(), String> {
 /// call. `Ok(())` for base-68000 mnemonics, for mnemonics this table
 /// doesn't know about (nothing to gate), and for any mnemonic when `cpu`
 /// meets its minimum.
-pub fn check_mnemonic_cpu(mnemonic: &str, cpu: &str) -> Result<(), String> {
-    match min_cpu_for_mnemonic(mnemonic) {
-        Some(min) => check_cpu_at_least(cpu, min).map_err(|_| {
-            format!(
-                "{} not available on {} (requires {} or later)",
-                mnemonic,
-                cpu,
-                min.name()
-            )
-        }),
-        None => Ok(()),
+///
+/// `fpu` says that a 68000 or 68010 target has the 68881/68882 instruction
+/// set, which its system emulates through the line-F trap. It admits those
+/// instructions and nothing else: addressing modes, branch forms and the
+/// 68040's own FPU instructions stay a matter of `cpu`.
+pub fn check_mnemonic_cpu(mnemonic: &str, cpu: &str, fpu: bool) -> Result<(), String> {
+    let Some(min) = min_cpu_for_mnemonic(mnemonic) else {
+        return Ok(());
+    };
+    let coprocessor = is_68881_instruction(mnemonic);
+    if (coprocessor && fpu) || check_cpu_at_least(cpu, min).is_ok() {
+        return Ok(());
     }
+    Err(format!(
+        "{mnemonic} not available on {cpu} (requires {} or later{})",
+        min.name(),
+        if coprocessor {
+            ", or --fpu for a 68881/68882"
+        } else {
+            ""
+        }
+    ))
 }
 
 /// Lowest CPU level (68010 = 1 … 68060 = 5) that has MOVEC control
@@ -269,25 +286,25 @@ mod tests {
 
     #[test]
     fn base_68000_mnemonics_ungated() {
-        assert!(check_mnemonic_cpu("MOVE", "68000").is_ok());
-        assert!(check_mnemonic_cpu("ADD", "68000").is_ok());
+        assert!(check_mnemonic_cpu("MOVE", "68000", false).is_ok());
+        assert!(check_mnemonic_cpu("ADD", "68000", false).is_ok());
         assert_eq!(min_cpu_for_mnemonic("MOVE"), None);
     }
 
     #[test]
     fn movec_requires_68010() {
-        assert!(check_mnemonic_cpu("MOVEC", "68000").is_err());
-        assert!(check_mnemonic_cpu("MOVEC", "68010").is_ok());
-        assert!(check_mnemonic_cpu("MOVEC", "68020").is_ok());
+        assert!(check_mnemonic_cpu("MOVEC", "68000", false).is_err());
+        assert!(check_mnemonic_cpu("MOVEC", "68010", false).is_ok());
+        assert!(check_mnemonic_cpu("MOVEC", "68020", false).is_ok());
     }
 
     #[test]
     fn bitfield_requires_68020_not_just_not_68000() {
         // Regression: previous checks in enc_bitfield.rs correctly excluded
         // both 68000 and 68010, this locks that in centrally.
-        assert!(check_mnemonic_cpu("BFINS", "68000").is_err());
-        assert!(check_mnemonic_cpu("BFINS", "68010").is_err());
-        assert!(check_mnemonic_cpu("BFINS", "68020").is_ok());
+        assert!(check_mnemonic_cpu("BFINS", "68000", false).is_err());
+        assert!(check_mnemonic_cpu("BFINS", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("BFINS", "68020", false).is_ok());
     }
 
     #[test]
@@ -295,72 +312,88 @@ mod tests {
         // Regression for the enc_math.rs gap: DIVSL/DIVUL previously
         // correctly excluded 68010 (`cpu == "68000" || cpu == "68010"`),
         // this centralizes and locks in the same behavior.
-        assert!(check_mnemonic_cpu("DIVSL", "68010").is_err());
-        assert!(check_mnemonic_cpu("DIVSL", "68020").is_ok());
+        assert!(check_mnemonic_cpu("DIVSL", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("DIVSL", "68020", false).is_ok());
     }
 
     #[test]
     fn cas2_now_gated() {
         // Regression: enc_cas2 previously took no cpu parameter at all and
         // was completely ungated.
-        assert!(check_mnemonic_cpu("CAS2", "68010").is_err());
-        assert!(check_mnemonic_cpu("CAS2", "68020").is_ok());
+        assert!(check_mnemonic_cpu("CAS2", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("CAS2", "68020", false).is_ok());
     }
 
     #[test]
     fn pack_unpk_now_gated() {
-        assert!(check_mnemonic_cpu("PACK", "68010").is_err());
-        assert!(check_mnemonic_cpu("UNPK", "68000").is_err());
-        assert!(check_mnemonic_cpu("PACK", "68020").is_ok());
+        assert!(check_mnemonic_cpu("PACK", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("UNPK", "68000", false).is_err());
+        assert!(check_mnemonic_cpu("PACK", "68020", false).is_ok());
     }
 
     #[test]
     fn rtm_now_gated() {
-        assert!(check_mnemonic_cpu("RTM", "68010").is_err());
-        assert!(check_mnemonic_cpu("RTM", "68020").is_ok());
+        assert!(check_mnemonic_cpu("RTM", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("RTM", "68020", false).is_ok());
     }
 
     #[test]
     fn bkpt_rtd_require_68010() {
-        assert!(check_mnemonic_cpu("BKPT", "68000").is_err());
-        assert!(check_mnemonic_cpu("RTD", "68000").is_err());
-        assert!(check_mnemonic_cpu("BKPT", "68010").is_ok());
+        assert!(check_mnemonic_cpu("BKPT", "68000", false).is_err());
+        assert!(check_mnemonic_cpu("RTD", "68000", false).is_err());
+        assert!(check_mnemonic_cpu("BKPT", "68010", false).is_ok());
     }
 
     #[test]
     fn fpu_mnemonics_require_68020() {
-        assert!(check_mnemonic_cpu("FADD", "68010").is_err());
-        assert!(check_mnemonic_cpu("FADD", "68020").is_ok());
-        assert!(check_mnemonic_cpu("FBEQ", "68010").is_err());
-        assert!(check_mnemonic_cpu("FDBEQ", "68010").is_err());
-        assert!(check_mnemonic_cpu("FTRAPEQ", "68010").is_err());
-        assert!(check_mnemonic_cpu("FNOP", "68010").is_err());
-        assert!(check_mnemonic_cpu("FNOP", "68020").is_ok());
+        assert!(check_mnemonic_cpu("FADD", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("FADD", "68020", false).is_ok());
+        assert!(check_mnemonic_cpu("FBEQ", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("FDBEQ", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("FTRAPEQ", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("FNOP", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("FNOP", "68020", false).is_ok());
+    }
+
+    #[test]
+    fn fpu_flag_admits_the_68881_and_nothing_else() {
+        for cpu in ["68000", "68010"] {
+            for m in ["FADD", "FMOVECR", "FBEQ", "FDBEQ", "FTRAPEQ", "FSAVE"] {
+                assert!(check_mnemonic_cpu(m, cpu, true).is_ok(), "{m} {cpu}");
+                let err = check_mnemonic_cpu(m, cpu, false).unwrap_err();
+                assert!(err.contains("--fpu"), "{err}");
+            }
+            for m in ["FSMOVE", "FDADD", "BFINS", "TRAPEQ", "PMOVE"] {
+                let err = check_mnemonic_cpu(m, cpu, true).unwrap_err();
+                assert!(!err.contains("--fpu"), "{err}");
+            }
+        }
+        assert!(check_mnemonic_cpu("FSMOVE", "68020", true).is_err());
     }
 
     #[test]
     fn mmu_requires_68020() {
-        assert!(check_mnemonic_cpu("PMOVE", "68010").is_err());
-        assert!(check_mnemonic_cpu("PMOVE", "68020").is_ok());
-        assert!(check_mnemonic_cpu("PBBS", "68010").is_err());
-        assert!(check_mnemonic_cpu("PTRAPCC", "68020").is_ok());
-        assert!(check_mnemonic_cpu("PMOVEFD", "68020").is_err());
+        assert!(check_mnemonic_cpu("PMOVE", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("PMOVE", "68020", false).is_ok());
+        assert!(check_mnemonic_cpu("PBBS", "68010", false).is_err());
+        assert!(check_mnemonic_cpu("PTRAPCC", "68020", false).is_ok());
+        assert!(check_mnemonic_cpu("PMOVEFD", "68020", false).is_err());
     }
 
     #[test]
     fn move16_and_cache_ops_require_68040() {
-        assert!(check_mnemonic_cpu("MOVE16", "68030").is_err());
-        assert!(check_mnemonic_cpu("MOVE16", "68040").is_ok());
-        assert!(check_mnemonic_cpu("CINVA", "68030").is_err());
-        assert!(check_mnemonic_cpu("CPUSHA", "68030").is_err());
-        assert!(check_mnemonic_cpu("PFLUSHAN", "68030").is_err());
-        assert!(check_mnemonic_cpu("PFLUSHAN", "68040").is_ok());
+        assert!(check_mnemonic_cpu("MOVE16", "68030", false).is_err());
+        assert!(check_mnemonic_cpu("MOVE16", "68040", false).is_ok());
+        assert!(check_mnemonic_cpu("CINVA", "68030", false).is_err());
+        assert!(check_mnemonic_cpu("CPUSHA", "68030", false).is_err());
+        assert!(check_mnemonic_cpu("PFLUSHAN", "68030", false).is_err());
+        assert!(check_mnemonic_cpu("PFLUSHAN", "68040", false).is_ok());
     }
 
     #[test]
     fn lpstop_requires_68060() {
-        assert!(check_mnemonic_cpu("LPSTOP", "68040").is_err());
-        assert!(check_mnemonic_cpu("LPSTOP", "68060").is_ok());
+        assert!(check_mnemonic_cpu("LPSTOP", "68040", false).is_err());
+        assert!(check_mnemonic_cpu("LPSTOP", "68060", false).is_ok());
     }
 
     #[test]
@@ -379,6 +412,6 @@ mod tests {
         // permissive fallback for forward-compat CPU names; this is a
         // known, intentional tradeoff documented at the CLI-validation
         // layer (bogus --cpu values are rejected there, not here).
-        assert!(check_mnemonic_cpu("LPSTOP", "68060").is_ok());
+        assert!(check_mnemonic_cpu("LPSTOP", "68060", false).is_ok());
     }
 }

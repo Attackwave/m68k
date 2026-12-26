@@ -91,13 +91,17 @@ pub(crate) fn cpu_after(line: &ParsedSourceLine, cpu: MinCpu) -> MinCpu {
             Some(name) => MinCpu::from_name(name.trim_start_matches("mc")).unwrap_or(cpu),
             None => cpu,
         },
-        "fpu"
-            if arg.as_deref() != Some("0")
-                && matches!(cpu, MinCpu::Mc68000 | MinCpu::Mc68010 | MinCpu::Mc68020) =>
-        {
-            MinCpu::Mc68030
-        }
         _ => cpu,
+    }
+}
+
+/// Whether 68881/68882 instructions are accepted at the end of `line`
+/// whatever the CPU, `fpu` being the state before it.
+pub(crate) fn fpu_after(line: &ParsedSourceLine, fpu: bool) -> bool {
+    if line.mnemonic.eq_ignore_ascii_case("fpu") {
+        line.operands.first().is_none_or(|a| a.trim() != "0")
+    } else {
+        fpu
     }
 }
 

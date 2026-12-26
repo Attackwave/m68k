@@ -24,7 +24,7 @@ fn link(sources: &[(&str, &str)]) -> Result<GasImage, Vec<GasError>> {
             text: text.to_string(),
         })
         .collect();
-    assemble(&files, "68000", 0)
+    assemble(&files, "68000", false, 0)
 }
 
 fn ok(sources: &[(&str, &str)]) -> GasImage {
@@ -77,7 +77,12 @@ fn fixtures_match_gnu_as_and_ld() {
             })
             .collect();
         let cpu = fs::read_to_string(dir.join("cpu.txt")).unwrap_or_else(|_| "68000".into());
-        let image = assemble(&files, cpu.trim(), 0).unwrap_or_else(|e| panic!("{dir:?}: {e:?}"));
+        // "68000 68881": a 68000 with the FPU.
+        let (cpu, fpu) = match cpu.trim().split_once(' ') {
+            Some((cpu, _)) => (cpu, true),
+            None => (cpu.trim(), false),
+        };
+        let image = assemble(&files, cpu, fpu, 0).unwrap_or_else(|e| panic!("{dir:?}: {e:?}"));
         let expected = dir.join("expected");
         let bytes = fs::read(expected.join("image.bin")).unwrap();
         assert!(
@@ -268,6 +273,7 @@ fn unsupported_input_is_refused() {
                 text: text.into(),
             }],
             cpu,
+            false,
             0,
         )
     };
@@ -303,6 +309,7 @@ fn fpu_code_is_checked() {
                 text: format!("\t.text\n{text}"),
             }],
             cpu,
+            false,
             0,
         )
         .map_err(|e| e.iter().map(ToString::to_string).collect::<Vec<_>>())
@@ -335,6 +342,7 @@ fn hostile_input_is_an_error_not_a_crash() {
                 text: text.to_string(),
             }],
             cpu,
+            false,
             origin,
         )
         .map_err(|e| e.iter().map(ToString::to_string).collect::<Vec<_>>())
@@ -455,7 +463,8 @@ fn weak_symbols_and_aliases() {
                 text: text.to_string(),
             })
             .collect();
-        assemble(&files, cpu, 0).map_err(|e| e.iter().map(ToString::to_string).collect::<Vec<_>>())
+        assemble(&files, cpu, false, 0)
+            .map_err(|e| e.iter().map(ToString::to_string).collect::<Vec<_>>())
     };
     // An undefined weak symbol is 0 and needs no fixup. Calling it
     // becomes `jsr` absolute on a 68020 as well: a 32-bit displacement to

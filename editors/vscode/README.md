@@ -84,6 +84,7 @@ running on port 2345.
 | Setting | Default | Purpose |
 |---|---|---|
 | `m68k.cpu` | `68000` | Target CPU for diagnostics and builds |
+| `m68k.fpu` | `false` | Accept 68881/68882 instructions on a 68000/68010 (`--fpu`) |
 | `m68k.includePaths` | `[]` | Extra `INCLUDE` directories (`-I`), relative to the workspace folder |
 | `m68k.mainFile` | | Main source of a program built from `INCLUDE`s; checked as one unit, built and debugged by F5 |
 | `m68k.optimize` | `false` | Size-changing optimizations (`--optimize`) for diagnostics and builds |

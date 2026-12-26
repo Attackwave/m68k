@@ -1,20 +1,14 @@
 //! FPU (68881/68882) instruction encoders.
+//!
+//! Whether the target has an FPU is not checked here but once per
+//! instruction, in `m68k_core::cpu_gate::check_mnemonic_cpu`. `cpu` decides
+//! the addressing modes: a 68000 with an FPU has only its own.
 
 use m68k_core::ea_categories::ea;
 use m68k_core::errors::AsmError;
 use m68k_core::operands::Operand;
 
 use crate::ea_encode::encode_ea;
-
-fn check_fpu_cpu(cpu: &str) -> Result<(), AsmError> {
-    if cpu == "68000" || cpu == "68010" {
-        Err(AsmError::new(
-            "FPU instructions require 68020/68881 or later",
-        ))
-    } else {
-        Ok(())
-    }
-}
 
 /// A k-factor for `FMOVE.P FPn,<ea>{...}` (packed-decimal store direction
 /// only — reading `<ea>,FPn` has no k-factor). Selects how many digits of
@@ -74,8 +68,6 @@ pub fn enc_fpu_arith(
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
-
     // FTST has no destination; its field stays 0 (`ftst fp3` is
     // f200 0c3a), and `ftst <ea>` takes no FPn at all.
     const FTST: u16 = 0x3A;
@@ -137,8 +129,6 @@ pub fn enc_fmove(
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
-
     if kfactor.is_some() && !matches!((src, dst), (Operand::FpReg(_), _)) {
         return Err(AsmError::new(
             "k-factor ({#k} or {Dn}) is only valid on FMOVE.P FPn,<ea> (store direction)",
@@ -208,8 +198,7 @@ fn single_dreg(mask: u8) -> u16 {
 }
 
 /// Encode FMOVECR #rom_offset,FPn: load a ROM constant into an FPU register.
-pub fn enc_fmovecr(rom_offset: i64, fpd: u8, cpu: &str) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
+pub fn enc_fmovecr(rom_offset: i64, fpd: u8) -> Result<Vec<u16>, AsmError> {
     let ext = (2u16 << 13) | (0x7 << 10) | ((fpd as u16) << 7) | ((rom_offset as u16) & 0x7F);
     Ok(vec![0xF200, ext])
 }
@@ -223,7 +212,6 @@ pub fn enc_fsincos(
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
     let cmd = 0x30 | (cos_dst & 0x7) as u16;
 
     match src {
@@ -254,7 +242,6 @@ pub fn enc_fpu_short(
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
     match src {
         Operand::FpReg(fps) => {
             let ext = ((*fps as u16) << 10) | ((fpd as u16) << 7) | cmd;
@@ -297,7 +284,6 @@ pub fn enc_fmovem_regs_to_mem(
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
     let (mode, reg, ext_words) = encode_ea(dst, "x", ext_pc, ea::CONTROL_ALT | ea::APREDEC, cpu)?;
     let is_predec = mode == 4;
     let (list_mode, mask) = if is_predec {
@@ -321,7 +307,6 @@ pub fn enc_fmovem_dynamic(
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
     let allowed = if to_memory {
         ea::CONTROL_ALT | ea::APREDEC
     } else {
@@ -347,7 +332,6 @@ pub fn enc_fmovem_mem_to_regs(
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
     let (mode, reg, ext_words) = encode_ea(src, "x", ext_pc, ea::CONTROL | ea::APOSTINC, cpu)?;
     let ext = (0b11u16 << 14) | (0b10 << 11) | (reverse_fp_mask(regs.0) as u16);
     let mut words = vec![0xF200 | ((mode as u16) << 3) | (reg as u16), ext];
@@ -362,7 +346,6 @@ pub fn enc_fmovem_ctrl_to_mem(
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
     let (mode, reg, ext_words) = encode_ea(
         dst,
         "l",
@@ -383,7 +366,6 @@ pub fn enc_fmovem_mem_to_ctrl(
     ext_pc: u32,
     cpu: &str,
 ) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
     let (mode, reg, ext_words) = encode_ea(
         src,
         "l",
@@ -437,7 +419,6 @@ pub fn enc_fdbcc(cc: u16, dn: u8, target: i64, pc_after_ext: u32) -> Result<Vec<
 
 /// Encode `FScc <ea>`: set byte at `ea` to all-ones/all-zeros based on FPU condition `cc`.
 pub fn enc_fscc(cc: u16, dst: &Operand, ext_pc: u32, cpu: &str) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
     let (mode, reg, ext_words) = encode_ea(dst, "b", ext_pc, ea::DATA_ALT, cpu)?;
     let mut words = vec![0xF240 | ((mode as u16) << 3) | (reg as u16), cc];
     words.extend(ext_words);
@@ -455,7 +436,6 @@ pub fn enc_ftrapcc(cc: u16, imm: Option<(i64, &str)>) -> Result<Vec<u16>, AsmErr
 
 /// Encode `FSAVE <ea>`: save FPU internal state (68881/68882 only, EA_CONTROL_ALT|predecrement).
 pub fn enc_fsave(dst: &Operand, ext_pc: u32, cpu: &str) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
     let (mode, reg, ext_words) = encode_ea(dst, "b", ext_pc, ea::CONTROL_ALT | ea::APREDEC, cpu)?;
     let mut words = vec![0xF300 | ((mode as u16) << 3) | (reg as u16)];
     words.extend(ext_words);
@@ -464,7 +444,6 @@ pub fn enc_fsave(dst: &Operand, ext_pc: u32, cpu: &str) -> Result<Vec<u16>, AsmE
 
 /// Encode `FRESTORE <ea>`: restore FPU internal state (EA_CONTROL|postincrement).
 pub fn enc_frestore(src: &Operand, ext_pc: u32, cpu: &str) -> Result<Vec<u16>, AsmError> {
-    check_fpu_cpu(cpu)?;
     let (mode, reg, ext_words) = encode_ea(src, "b", ext_pc, ea::CONTROL | ea::APOSTINC, cpu)?;
     let mut words = vec![0xF340 | ((mode as u16) << 3) | (reg as u16)];
     words.extend(ext_words);
@@ -537,7 +516,7 @@ mod tests {
 
     #[test]
     fn test_fmovecr_reference_bytes() {
-        let words = enc_fmovecr(0, 0, "68020").unwrap();
+        let words = enc_fmovecr(0, 0).unwrap();
         assert_eq!(words, vec![0xF200, 0x5C00]);
     }
 
@@ -574,13 +553,6 @@ mod tests {
         let ea = Operand::AddrRegIndirectDisp(0, 8, false);
         let words = enc_fpu_arith(0x3A, &ea, None, Some("d"), 0, "68020").unwrap();
         assert_eq!(words, vec![0xF228, 0x543A, 0x0008]);
-    }
-
-    #[test]
-    fn test_fpu_requires_68020_or_later() {
-        let fp0 = Operand::FpReg(0);
-        assert!(enc_fpu_arith(0x04, &fp0, None, None, 0, "68000").is_err());
-        assert!(enc_fmove(&fp0, &Operand::FpReg(1), None, None, 0, "68000").is_err());
     }
 
     #[test]

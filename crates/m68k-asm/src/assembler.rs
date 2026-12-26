@@ -2233,9 +2233,11 @@ pub struct Assembler {
     line_pcs: Vec<(usize, u32)>, // (line_no, pc)
     /// Root directory for resolving INCLUDE/INCBIN paths.
     pub source_root: PathBuf,
-    /// The CPU each pass starts with; `MACHINE` and `FPU` change `cpu`
-    /// from their line on.
-    start_cpu: Option<String>,
+    /// The target has a 68881/68882 (or its emulation) whatever `cpu` is.
+    fpu: bool,
+    /// `cpu` and `fpu` as each pass starts; `MACHINE` and `FPU` change
+    /// them from their line on.
+    start_cpu: Option<(String, bool)>,
     /// `MACHINE ANY` is in force: no CPU is meant in particular.
     any_cpu: bool,
     /// Conditional assembly nesting.
@@ -2442,6 +2444,7 @@ impl Assembler {
             wordsum: None,
             branches: Vec::new(),
             cpu: "68000".to_string(),
+            fpu: false,
             start_cpu: None,
             any_cpu: false,
             max_errors: MAX_PASS2_ERRORS,
@@ -2672,6 +2675,12 @@ impl Assembler {
     /// Set the CPU target.
     pub fn set_cpu(&mut self, cpu: &str) {
         self.cpu = cpu.to_string();
+    }
+
+    /// Accept 68881/68882 instructions on a 68000 or 68010 too, whose
+    /// system emulates them. Later CPUs accept them either way.
+    pub fn set_fpu(&mut self, fpu: bool) {
+        self.fpu = fpu;
     }
 
     /// Errors pass 2 collects before it gives up on the rest of the
@@ -3382,7 +3391,7 @@ impl Assembler {
             return Err(e);
         }
         let parsed = parse_source(&expanded);
-        self.start_cpu = Some(self.cpu.clone());
+        self.start_cpu = Some((self.cpu.clone(), self.fpu));
 
         self.jump_table_lines = jump_table_lines(&parsed);
 
@@ -3628,8 +3637,9 @@ impl Assembler {
 
     /// Go back to the CPU the source starts with, at the start of a pass.
     fn restart_cpu(&mut self) {
-        if let Some(cpu) = &self.start_cpu {
+        if let Some((cpu, fpu)) = &self.start_cpu {
             self.cpu = cpu.clone();
+            self.fpu = *fpu;
         }
         self.any_cpu = false;
     }
@@ -3642,17 +3652,13 @@ impl Assembler {
     /// which is how the reference behaves, and how sources that carry their
     /// own requirements are written.
     fn select_cpu(&mut self, name: &str, args: &[String], line_no: usize) -> Result<(), AsmError> {
-        // `FPU <n>`: a non-zero argument enables coprocessor instructions.
-        // Those are gated on the CPU level here, so this raises the floor
-        // to a model that has an FPU rather than tracking a separate flag.
+        // `FPU <n>`: a non-zero argument (the coprocessor ID) enables the
+        // 68881/68882 instructions, 0 disables them again. The CPU stays.
         if name == "fpu" {
-            let enabled = match args.first() {
+            self.fpu = match args.first() {
                 Some(arg) => evaluate_expr_str(arg, &self.symbols, self.pc).unwrap_or(1) != 0,
                 None => true,
             };
-            if enabled && matches!(self.cpu.as_str(), "68000" | "68010" | "68020") {
-                self.cpu = "68030".to_string();
-            }
             return Ok(());
         }
         if let Some(arg) = args.first() {
@@ -5046,7 +5052,7 @@ impl Assembler {
         // PACK/UNPK/PFLUSH/PTESTR/PTESTW), and the generic encoder.rs
         // dispatch in one place, replacing the previously scattered (and
         // inconsistent, some missing entirely) per-encoder cpu checks.
-        m68k_core::cpu_gate::check_mnemonic_cpu(&mnemonic.to_uppercase(), &self.cpu)
+        m68k_core::cpu_gate::check_mnemonic_cpu(&mnemonic.to_uppercase(), &self.cpu, self.fpu)
             .map_err(|msg| AsmError::with_line(msg, line.line_no))?;
 
         // Parse operands. A parse failure is kept rather than discarded:

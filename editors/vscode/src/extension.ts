@@ -19,6 +19,7 @@ function tool(context: vscode.ExtensionContext, name: string): string {
 /// what the build assembles.
 function analysisFlags(cfg: vscode.WorkspaceConfiguration): string[] {
   const flags = [];
+  if (cfg.get<boolean>('fpu')) flags.push('--fpu');
   if (cfg.get<boolean>('optimize')) flags.push('--optimize');
   if (cfg.get<boolean>('stackCheck')) flags.push('--stack-check');
   if (cfg.get<boolean>('flagCheck')) flags.push('--flag-check');
@@ -209,7 +210,7 @@ export async function activate(context: vscode.ExtensionContext) {
       await startClient(context);
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      const keys = ['m68k.cpu', 'm68k.toolsPath', 'm68k.includePaths', 'm68k.mainFile', 'm68k.stackCheck', 'm68k.flagCheck', 'm68k.optimize'];
+      const keys = ['m68k.cpu', 'm68k.fpu', 'm68k.toolsPath', 'm68k.includePaths', 'm68k.mainFile', 'm68k.stackCheck', 'm68k.flagCheck', 'm68k.optimize'];
       if (keys.some((k) => e.affectsConfiguration(k))) {
         vscode.commands.executeCommand('m68k.restartServer');
       }

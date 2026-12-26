@@ -114,8 +114,14 @@ impl fmt::Display for GasError {
 }
 
 /// Assembles and links `files` into one image at `origin`. Every
-/// problem found is returned, each with its file and line.
-pub fn assemble(files: &[SourceFile], cpu: &str, origin: u32) -> Result<GasImage, Vec<GasError>> {
+/// problem found is returned, each with its file and line. `fpu` accepts
+/// 68881/68882 instructions on a 68000 or 68010 as well.
+pub fn assemble(
+    files: &[SourceFile],
+    cpu: &str,
+    fpu: bool,
+    origin: u32,
+) -> Result<GasImage, Vec<GasError>> {
     let fail = |message: String| {
         Err(vec![GasError {
             file: files.first().map(|f| f.name.clone()).unwrap_or_default(),
@@ -146,5 +152,5 @@ pub fn assemble(files: &[SourceFile], cpu: &str, origin: u32) -> Result<GasImage
     if !errors.is_empty() {
         return Err(errors);
     }
-    link::link(models, cpu, origin)
+    link::link(models, cpu, fpu, origin)
 }
