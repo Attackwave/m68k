@@ -22,5 +22,5 @@ fuzz_target!(|data: &[u8]| {
             text: String::from_utf8_lossy(text).into_owned(),
         })
         .collect();
-    let _ = assemble(&files, cpu, 0);
+    let _ = assemble(&files, cpu, first & 0x80 != 0, 0);
 });

@@ -19,6 +19,11 @@ struct Cli {
     #[arg(short, long, default_value = "68000")]
     cpu: String,
 
+    /// Accept 68881/68882 instructions on a 68000 or 68010 as well, as a
+    /// build with `m68k-asm --fpu` does
+    #[arg(long)]
+    fpu: bool,
+
     /// Add a directory to the INCLUDE search path (repeatable)
     #[arg(short = 'I', long = "include", value_name = "DIR")]
     include_paths: Vec<PathBuf>,
@@ -82,6 +87,7 @@ async fn main() {
         let backend = Backend::new(client);
         let config = LinterConfig {
             cpu: min_cpu,
+            fpu: args.fpu,
             include_paths: args.include_paths.clone(),
             main_file: args.main.clone(),
             stack_check: args.stack_check,

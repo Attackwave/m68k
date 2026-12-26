@@ -199,6 +199,7 @@ m68k-asm hello.s -f prg -o hello.prg          # Atari ST / TOS program
 - `input`: Path to the input source file. Use `-` to read the source from standard input; `-o` is then required, since there is no filename to derive an output path from. Relative `INCLUDE` paths resolve against the current directory in that case — pass `-I` for anything else.
 - `-o`, `--output`: Path to the output file. Use `-` to write to standard output (works for every format, including the binary ones). Defaults to the input name with a format-specific extension.
 - `-c`, `--cpu`: Target CPU model (`68000`, `68010`, `68020`, `68030`, `68040`, `68060`). Default is `68000`.
+- `--fpu` — accept the 68881/68882 instructions on a 68000 or 68010 as well (see [FPU on a 68000](#fpu-on-a-68000)).
 - `--origin <addr>` — default origin if the source has no `ORG` (hex with `$` or `0x` prefix, or decimal).
 - `-f`, `--format`: Output format (`binary`, `srecord`, `intel-hex`, `elf`, `ieee695`, `hunk-exe`, `prg`). Default is `binary`.
 - `-l`/`--listing <file>` — write an address/bytes/cycles/source listing. The cycles column gives the clocks of each instruction on the selected CPU (`10/8` for a branch taken/not taken, `38-70` for a data-dependent range); the footer sums them. See [Cycle counts](#cycle-counts) for what a count means on each model.
@@ -214,6 +215,21 @@ m68k-asm hello.s -f prg -o hello.prg          # Atari ST / TOS program
 - `--checksum megadrive` — write the Mega Drive cartridge checksum (the word sum from `$200` to the end) into the header word at `$18E`, after padding.
 - `--linedebug` — add source line debug info to a `hunk-exe` (see below).
 - `--syntax gas` — read GNU as syntax and link every input file into one binary image (see below).
+
+#### FPU on a 68000
+
+From the 68020 on, FPU instructions are accepted without further ado. A
+68000 or 68010 refuses them unless `--fpu` says that its system has the
+68881/68882 instruction set, usually by emulating it in the line-F trap
+handler. The option adds those instructions and nothing else: the CPU stays
+what `--cpu` says, so there is no `BRA.L`, no `MULU.L` and no scaled index
+or other 68020 addressing mode, in FPU instructions either. `FBcc.L` is an
+FPU instruction and is available; the 68040's `FSxxx`/`FDxxx` forms are not.
+
+In the source, `FPU 1` (any value but 0, or none) turns this on from its line
+on and `FPU 0` off again, for the 68000 and 68010; neither changes the CPU.
+With `--syntax gas`, `.fpu 68881` or `.fpu 68882` turns it on for the rest of
+the file.
 
 #### Diagnostics
 
@@ -342,6 +358,9 @@ m68k-asm --syntax gas -o prog.bin crt0.s main.s util.s crtend.s
 
 m68k-gcc -m68020 -Os -fno-pic -fomit-frame-pointer -S main.c
 m68k-asm --syntax gas --cpu 68020 -o prog.bin crt0.s main.s crtend.s
+
+m68k-gcc -m68000 -m68881 -Os -fno-pic -fomit-frame-pointer -S main.c
+m68k-asm --syntax gas --cpu 68000 --fpu -o prog.bin crt0.s main.s crtend.s
 ```
 
 The image holds every text section (`.text`, `.text.*`), then every
@@ -361,7 +380,7 @@ in `"aMS"` sections (1-, 2- or 4-byte characters) are stored once. The layout, t
 `jra`/`jbsr`/`jXX` (beyond 16-bit reach or to another file: absolute
 `jmp`/`jsr` on a 68000/68010, `bra.l`/`bsr.l`/`bcc.l` from the 68020 on;
 `fjXX` likewise to `fbcc.l`) and every encoding, including the 68020 full-format indices and the FPU
-(68881/68882 code from `-m68020`, the 68040's `fsxxx`/`fdxxx` forms from
+(68881/68882 code from `-m68020` or `-m68000 -m68881`, the 68040's `fsxxx`/`fdxxx` forms from
 `-m68040` on, floating-point constants as bit patterns), match GNU as
 with `ld`; `tests/gas/` holds the
 comparison scripts. The link defines `__image_end`, `__bss_start` (the

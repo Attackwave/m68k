@@ -70,6 +70,8 @@ pub struct Insn {
     pub mnemonic: String,
     pub size: Option<char>,
     pub ops: Vec<Op>,
+    /// A `.fpu` above it says the target has a 68881/68882.
+    pub fpu: bool,
 }
 
 /// An operand as written; `None` as the base of an index is `%pc`.
@@ -352,6 +354,8 @@ struct FileParser {
     /// Inside a discarded section: everything but a section switch is
     /// skipped.
     discarding: bool,
+    /// `.fpu` is in force.
+    fpu: bool,
     locals: HashSet<String>,
     /// Definitions seen so far of each numeric local label.
     numeric: HashMap<u32, u32>,
@@ -645,6 +649,14 @@ impl FileParser {
             ".type" | ".size" | ".ident" | ".file" | ".loc" | ".hidden" | ".internal"
             | ".protected" => return Ok(()),
             n if n.starts_with(".cfi_") => return Ok(()),
+            // Not a directive of GNU as, which has `-m68881` only.
+            ".fpu" => {
+                if !matches!(args.trim(), "68881" | "68882") {
+                    return Err(".fpu takes 68881 or 68882".into());
+                }
+                self.fpu = true;
+                return Ok(());
+            }
             _ => {}
         }
         if self.discarding {
@@ -835,6 +847,7 @@ impl FileParser {
             mnemonic: if base == "mov" { "move" } else { base }.to_string(),
             size,
             ops,
+            fpu: self.fpu,
         })
     }
 
@@ -1146,6 +1159,7 @@ pub fn parse_file(name: &str, text: &str) -> (FileModel, LineErrors) {
         },
         current: None,
         discarding: false,
+        fpu: false,
         locals: HashSet::new(),
         numeric: HashMap::new(),
         places: HashMap::new(),

@@ -19,7 +19,7 @@ and OUT_DIR/symbols.txt (`__image_end`, `__bss_start`, `__bss_end`).
 
 rebuilds every fixture set under tests/gas/fixtures/ (each directory's
 `files.txt` lists its sources in link order, an optional `cpu.txt` the
-CPU, 68000 without it).
+CPU, 68000 without it; `68000 68881` is a 68000 with an FPU).
 """
 
 import os
@@ -29,6 +29,7 @@ import tempfile
 
 PREFIX = os.environ.get("M68K_GNU_PREFIX", "m68k-linux-gnu-")
 # The CPU both assemblers target: `-m<cpu>` for GNU as, `--cpu` for m68k-asm.
+# `68000 68881` adds the FPU: `-m68881`, `--fpu`.
 CPU = os.environ.get("M68K_CPU", "68000")
 # readelf and nm are parsed: their messages must not be translated.
 os.environ["LC_ALL"] = "C"
@@ -79,7 +80,7 @@ def reference(out_dir, sources, cpu=CPU):
         objects = []
         for i, src in enumerate(sources):
             obj = os.path.join(work, f"{i:03d}.o")
-            run(PREFIX + "as", "-m" + cpu, "-o", obj, src)
+            run(PREFIX + "as", *("-m" + c for c in cpu.split()), "-o", obj, src)
             objects.append(obj)
         script = os.path.join(work, "image.ld")
         with open(script, "w") as f:

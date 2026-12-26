@@ -190,6 +190,8 @@ struct Linker {
     /// The first section of each file.
     sec_base: Vec<usize>,
     cpu: String,
+    /// 68881/68882 instructions are accepted whatever `cpu` is.
+    fpu: bool,
     errors: Vec<GasError>,
     /// Items already reported as wrong, not encoded again.
     failed: std::collections::HashSet<(usize, usize)>,
@@ -450,8 +452,15 @@ impl Linker {
         }
     }
 
+    fn check_cpu(&self, insn: &Insn, mnemonic: &str) -> Result<(), String> {
+        m68k_core::cpu_gate::check_mnemonic_cpu(mnemonic, &self.cpu, self.fpu || insn.fpu)
+    }
+
     fn classify_insn(&self, sec: usize, insn: &Insn) -> Result<(Form, u32), String> {
         if let Some((kind, cc)) = branch_kind(&insn.mnemonic) {
+            if matches!(kind, BranchKind::FJ | BranchKind::FB) {
+                self.check_cpu(insn, &insn.mnemonic.to_ascii_uppercase())?;
+            }
             let target = match (kind, insn.ops.as_slice()) {
                 (BranchKind::Db(_), [Op::DReg(_), Op::Abs(t, None)]) => t,
                 (BranchKind::Db(_), _) => return Err(format!("{} needs %dn,label", insn.mnemonic)),
@@ -1420,7 +1429,7 @@ impl Linker {
             ),
         }
         .map_err(|e| e.message)?;
-        m68k_core::cpu_gate::check_mnemonic_cpu(&mnemonic, &self.cpu)?;
+        self.check_cpu(insn, &mnemonic)?;
         // GNU as stores a negative byte immediate sign-extended over its
         // whole extension word (`#-1` is $FFFF); the CPU reads the low
         // byte only.
@@ -1832,7 +1841,12 @@ fn gas_choice(insn: &Insn) -> Result<(String, Option<char>), String> {
     Ok((chosen.to_ascii_uppercase(), insn.size))
 }
 
-pub fn link(files: Vec<FileModel>, cpu: &str, origin: u32) -> Result<GasImage, Vec<GasError>> {
+pub fn link(
+    files: Vec<FileModel>,
+    cpu: &str,
+    fpu: bool,
+    origin: u32,
+) -> Result<GasImage, Vec<GasError>> {
     let mut secs = Vec::new();
     let mut files = files;
     let mut sec_base = Vec::with_capacity(files.len());
@@ -1878,6 +1892,7 @@ pub fn link(files: Vec<FileModel>, cpu: &str, origin: u32) -> Result<GasImage, V
         word_stub: HashMap::new(),
         sec_base,
         cpu: cpu.to_string(),
+        fpu,
         errors: Vec::new(),
         failed: Default::default(),
     };

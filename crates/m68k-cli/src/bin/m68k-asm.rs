@@ -57,6 +57,13 @@ struct Args {
     #[arg(short, long, default_value = "68000")]
     cpu: String,
 
+    /// Accept 68881/68882 instructions on a 68000 or 68010 as well, for a
+    /// system that emulates them through the line-F trap. Everything else
+    /// (addressing modes, branches) stays that of --cpu; from the 68020 on
+    /// they are accepted without this option
+    #[arg(long)]
+    fpu: bool,
+
     /// Add a directory to the INCLUDE search path (repeatable), e.g.
     /// `-I /path/to/Include` for the Amiga system headers
     #[arg(short = 'I', long = "include", value_name = "DIR")]
@@ -424,7 +431,7 @@ fn run_gas(args: &Args) -> Result<(), String> {
         };
         files.push(m68k_asm::gas::SourceFile { name, text });
     }
-    let image = m68k_asm::gas::assemble(&files, &args.cpu, origin).map_err(|errors| {
+    let image = m68k_asm::gas::assemble(&files, &args.cpu, args.fpu, origin).map_err(|errors| {
         for e in &errors {
             eprintln!("{e}");
         }
@@ -541,6 +548,7 @@ fn run(args: Args) -> Result<(), String> {
     let new_assembler = |origin: u32| {
         let mut asm = Assembler::new(origin);
         asm.set_cpu(&args.cpu);
+        asm.set_fpu(args.fpu);
         asm.set_optimize(args.optimize);
         asm.set_analysis(args.stack_check || args.flag_check || args.stack_report.is_some());
         for dir in &args.include_paths {

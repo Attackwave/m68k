@@ -153,6 +153,10 @@ fn imm_byte(v: i64, what: &str) -> Result<u16, AsmError> {
 }
 
 /// Encode a single instruction given mnemonic, size, operands, current PC, and CPU.
+///
+/// The caller checks first that the target has the instruction at all
+/// ([`m68k_core::cpu_gate::check_mnemonic_cpu`]); `cpu` decides here which
+/// of its forms and addressing modes exist.
 pub fn encode_instruction(
     mnemonic: &str,
     size: Option<&str>,
@@ -1127,7 +1131,7 @@ pub fn encode_instruction(
 
         // FMOVECR #rom_offset,FPn
         "FMOVECR" => match (src, dst) {
-            (Some(Operand::Immediate(v)), Some(Operand::FpReg(fpd))) => enc_fmovecr(*v, *fpd, cpu),
+            (Some(Operand::Immediate(v)), Some(Operand::FpReg(fpd))) => enc_fmovecr(*v, *fpd),
             _ => Err(AsmError::new("FMOVECR requires #rom_offset,FPn")),
         },
 
@@ -1858,12 +1862,6 @@ mod tests {
             encode_instruction("FNOP", None, None, None, 0, "68020").unwrap(),
             vec![0xF280, 0x0000]
         );
-    }
-
-    #[test]
-    fn test_dispatch_fpu_requires_68020() {
-        let fp0 = Operand::FpReg(0);
-        assert!(encode_instruction("FSQRT", None, Some(&fp0), None, 0, "68000").is_err());
     }
 
     #[test]
