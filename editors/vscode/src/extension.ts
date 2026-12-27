@@ -70,17 +70,40 @@ function buildTask(context: vscode.ExtensionContext, def: vscode.TaskDefinition,
   return task;
 }
 
-/// Runs a task and resolves with its exit code.
+/// Runs a task and resolves with its exit code, `undefined` if it never had a
+/// process.
 async function runTask(task: vscode.Task): Promise<number | undefined> {
-  const execution = await vscode.tasks.executeTask(task);
-  return new Promise((resolve) => {
-    const sub = vscode.tasks.onDidEndTaskProcess((e) => {
-      if (e.execution === execution) {
-        sub.dispose();
-        resolve(e.exitCode);
-      }
+  // Listening starts before the task: a quick one ends before `executeTask`
+  // resolves.
+  const ended = new Map<vscode.TaskExecution, number | undefined>();
+  let check = () => {};
+  const end = (execution: vscode.TaskExecution, code: number | undefined) => {
+    if (!ended.has(execution)) ended.set(execution, code);
+    check();
+  };
+  const subscriptions = [
+    vscode.tasks.onDidEndTaskProcess((e) => end(e.execution, e.exitCode)),
+    // Also sent without a process; with one, its exit code comes first.
+    vscode.tasks.onDidEndTask((e) => setTimeout(() => end(e.execution, undefined), 200)),
+  ];
+  try {
+    const execution = await vscode.tasks.executeTask(task);
+    return await new Promise((resolve) => {
+      check = () => {
+        if (ended.has(execution)) resolve(ended.get(execution));
+      };
+      check();
     });
-  });
+  } finally {
+    subscriptions.forEach((s) => s.dispose());
+  }
+}
+
+/// The source a debug session builds: the main file when one is set (the
+/// active file is then usually one of its includes), else the active one.
+function debugSource(): string | undefined {
+  const doc = vscode.window.activeTextEditor?.document;
+  return mainFile() ?? (doc?.languageId === 'm68k' ? doc.uri.fsPath : undefined);
 }
 
 /// F5 without launch.json: build the active file, debug its hunk executable.
@@ -95,9 +118,7 @@ function debugConfigurations(context: vscode.ExtensionContext): vscode.DebugConf
         }
         config = { type: 'm68k', request: 'launch', name: 'Debug in UAE', stopOnEntry: true };
       }
-      // The program is the main file when one is set; the active file is
-      // then usually one of its includes.
-      const source = mainFile() ?? (doc?.languageId === 'm68k' ? doc.uri.fsPath : undefined);
+      const source = debugSource();
       if (!config.program && source) {
         config.program = source.replace(/\.[^./\\]+$/, '');
       }
@@ -115,7 +136,13 @@ function debugConfigurations(context: vscode.ExtensionContext): vscode.DebugConf
         if (pick === 'Open Settings') vscode.commands.executeCommand('workbench.action.openSettings', 'm68k.emulator');
         if (pick !== 'Attach') return undefined;
       }
+      return config;
+    },
 
+    // The build needs `program` with its variables (`${fileDirname}`)
+    // replaced, which only happens between the two steps.
+    async resolveDebugConfigurationWithSubstitutedVariables(_folder, config) {
+      const source = debugSource();
       const scope = source && vscode.workspace.getWorkspaceFolder(vscode.Uri.file(source));
       if (config.build !== false && source && scope) {
         await vscode.workspace.saveAll(false);

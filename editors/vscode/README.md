@@ -16,6 +16,10 @@ debug adapter ship with the extension; nothing else needs to be on `PATH`.
   reports each included file's own errors on its own lines, with the
   symbols and macros of the whole program in scope; unsaved edits count.
   Without it, every file is checked on its own.
+- **Find references and rename** cover every file of the program: the main
+  file and all it includes, or without one the open files and what they
+  include. A rename is refused where it would edit a file outside the
+  workspace.
 - **Cycle counts**: the time of every instruction at the end of its line, for
   the CPU in `m68k.cpu` (or a `MACHINE` line above), from the execution time
   tables of that model's manual, shown as `(12 cyc)`. Instructions that

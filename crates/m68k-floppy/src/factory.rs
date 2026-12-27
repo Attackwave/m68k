@@ -20,6 +20,15 @@ pub enum FloppyImage {
 }
 
 impl FloppyImageReader for FloppyImage {
+    fn sectors_per_track(&self) -> u32 {
+        match self {
+            FloppyImage::Adf(b) => b.sectors_per_track(),
+            FloppyImage::Uae(b) => b.sectors_per_track(),
+            FloppyImage::NativeIpf(b) => b.sectors_per_track(),
+            FloppyImage::St(b) => b.sectors_per_track(),
+        }
+    }
+
     fn read_sector(&mut self, track: u32, side: u32, sector: u32) -> Result<Vec<u8>, FloppyError> {
         match self {
             FloppyImage::Adf(b) => b.read_sector(track, side, sector),

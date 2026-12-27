@@ -143,6 +143,7 @@ pub fn generate_prg<F>(base: &Assembler, reassemble: F) -> Result<Vec<u8>, AsmEr
 where
     F: Fn(u32, &[(SectionKind, u32)]) -> Result<Assembler, AsmError>,
 {
+    base.sections.check_bss()?;
     let origin = base.origin();
     let laid_out = |at: u32, (text_len, data_len, _): (u32, u32, u32)| {
         let overrides = [
@@ -206,6 +207,12 @@ where
         let a = u32::from_be_bytes(image[k..k + 4].try_into().unwrap());
         let b = u32::from_be_bytes(moved[k..k + 4].try_into().unwrap());
         if b.wrapping_sub(a) == RELOC_PROBE {
+            if k == 0 {
+                return Err(AsmError::new(
+                    "the program starts with an address, which the relocation table of a \
+                     TOS program cannot name; put an instruction before it",
+                ));
+            }
             relocs.push(k as u32);
             explained[k..k + 4].fill(true);
             // The file holds offsets from the text start; GEMDOS adds the

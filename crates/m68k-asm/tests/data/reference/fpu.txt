@@ -128,7 +128,7 @@ fmove.l d0,fpcr | f2009000
 fmove.l fpcr,d0 | f200b000
 fmove.l d0,fpsr | f2008800
 fmove.l d0,fpiar | f2008400
-fmovem.x d0-d7,(a0) | f210f0ff
+fmovem.x fp0-fp7,(a0) | f210f0ff
 fmovem.x (a0),fp0-fp7 | f210d0ff
 fmovem.x fp0-fp7,-(sp) | f227e0ff
 fmovem.l fpcr/fpsr,(a0) | f210b800

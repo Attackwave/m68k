@@ -265,11 +265,13 @@ pub fn enc_pea(src: &Operand, pc: u32, cpu: &str) -> Result<Vec<u16>, AsmError> 
 /// Encode LINK instruction.
 /// LINK.W An,#disp (16-bit displacement, all CPUs)
 /// LINK.L An,#disp (32-bit displacement, 68020+)
-pub fn enc_link(reg: u8, displacement: i32, size: &str, cpu: &str) -> Result<Vec<u16>, AsmError> {
+pub fn enc_link(reg: u8, displacement: i64, size: &str, cpu: &str) -> Result<Vec<u16>, AsmError> {
     match size {
         "w" | "" => {
             let op = 0x4E50 | (reg as u16);
-            Ok(vec![op, (displacement & 0xFFFF) as u16])
+            let mut words = vec![op];
+            words.extend(immediate_words(displacement, "w")?);
+            Ok(words)
         }
         "l" => {
             if crate::ea_encode::cpu_level(cpu) < 2 {
@@ -280,9 +282,9 @@ pub fn enc_link(reg: u8, displacement: i32, size: &str, cpu: &str) -> Result<Vec
             // padding word. verified against reference output for
             // `LINK.L A5,#$12345678` -> 480D 1234 5678.
             let op = 0x4808 | (reg as u16);
-            let hi = ((displacement >> 16) & 0xFFFF) as u16;
-            let lo = (displacement & 0xFFFF) as u16;
-            Ok(vec![op, hi, lo])
+            let mut words = vec![op];
+            words.extend(immediate_words(displacement, "l")?);
+            Ok(words)
         }
         _ => Err(AsmError::new("invalid size for LINK")),
     }
@@ -553,11 +555,11 @@ pub fn enc_trapcc(cond: &str, imm: Option<(i64, &str)>, cpu: &str) -> Result<Vec
     // output for `trapeq`/`trapne.w #$1234`/`trapmi.l #$12345678`.
     match imm {
         None => Ok(vec![base | 4]),
-        Some((val, "w")) | Some((val, "")) => Ok(vec![base | 2, (val & 0xFFFF) as u16]),
-        Some((val, "l")) => {
-            let hi = ((val >> 16) & 0xFFFF) as u16;
-            let lo = (val & 0xFFFF) as u16;
-            Ok(vec![base | 3, hi, lo])
+        Some((val, size @ ("w" | "" | "l"))) => {
+            let (mode, size) = if size == "l" { (3, "l") } else { (2, "w") };
+            let mut words = vec![base | mode];
+            words.extend(immediate_words(val, size)?);
+            Ok(words)
         }
         _ => Err(AsmError::new("invalid size for TRAPcc")),
     }
@@ -597,16 +599,9 @@ fn areg_size_opmode_bit(size: &str) -> u16 {
 
 /// Encode ADDA instruction (immediate).
 pub fn enc_adda_imm(value: i64, reg: u8, size: &str) -> Result<Vec<u16>, AsmError> {
-    let op = 0xD0FC | ((reg as u16) << 9) | areg_size_opmode_bit(size);
-    if size == "l" {
-        Ok(vec![
-            op,
-            ((value >> 16) & 0xFFFF) as u16,
-            (value & 0xFFFF) as u16,
-        ])
-    } else {
-        Ok(vec![op, (value & 0xFFFF) as u16])
-    }
+    let mut words = vec![0xD0FC | ((reg as u16) << 9) | areg_size_opmode_bit(size)];
+    words.extend(immediate_words(value, size)?);
+    Ok(words)
 }
 
 /// Encode ADDA instruction (EA). Source EA accepts any addressing mode
@@ -631,16 +626,9 @@ pub fn enc_adda_ea(
 
 /// Encode SUBA instruction (immediate).
 pub fn enc_suba_imm(value: i64, reg: u8, size: &str) -> Result<Vec<u16>, AsmError> {
-    let op = 0x90FC | ((reg as u16) << 9) | areg_size_opmode_bit(size);
-    if size == "l" {
-        Ok(vec![
-            op,
-            ((value >> 16) & 0xFFFF) as u16,
-            (value & 0xFFFF) as u16,
-        ])
-    } else {
-        Ok(vec![op, (value & 0xFFFF) as u16])
-    }
+    let mut words = vec![0x90FC | ((reg as u16) << 9) | areg_size_opmode_bit(size)];
+    words.extend(immediate_words(value, size)?);
+    Ok(words)
 }
 
 /// Encode SUBA instruction (EA). Source EA accepts any addressing mode
@@ -674,7 +662,7 @@ pub fn enc_suba_ea(
 /// Byte accepts `-128..=255` and word `-32768..=65535`: both the signed
 /// and the unsigned spelling of the same bit pattern are in normal use
 /// (`#-1` and `#$FF` mean one thing here).
-fn immediate_words(value: i64, size: &str) -> Result<Vec<u16>, AsmError> {
+pub(crate) fn immediate_words(value: i64, size: &str) -> Result<Vec<u16>, AsmError> {
     match size {
         "b" => {
             if !(-128..=255).contains(&value) {
@@ -692,11 +680,36 @@ fn immediate_words(value: i64, size: &str) -> Result<Vec<u16>, AsmError> {
             }
             Ok(vec![(value & 0xFFFF) as u16])
         }
-        _ => Ok(vec![
-            ((value >> 16) & 0xFFFF) as u16,
-            (value & 0xFFFF) as u16,
-        ]),
+        _ => {
+            if !(-(1i64 << 31)..1i64 << 32).contains(&value) {
+                return Err(AsmError::new(format!(
+                    "long immediate {value} does not fit in 32 bits"
+                )));
+            }
+            Ok(vec![
+                ((value >> 16) & 0xFFFF) as u16,
+                (value & 0xFFFF) as u16,
+            ])
+        }
     }
+}
+
+/// `value` as an instruction field that holds `range`.
+pub(crate) fn field(
+    value: i64,
+    range: std::ops::RangeInclusive<u16>,
+    what: &str,
+) -> Result<u16, AsmError> {
+    u16::try_from(value)
+        .ok()
+        .filter(|v| range.contains(v))
+        .ok_or_else(|| {
+            AsmError::new(format!(
+                "{what} {value} is out of range ({}..{})",
+                range.start(),
+                range.end()
+            ))
+        })
 }
 
 /// Encode ADDI instruction.
@@ -1029,7 +1042,7 @@ pub fn enc_callm(arg: &Operand, ea: &Operand, pc: u32, cpu: &str) -> Result<Vec<
         return Err(AsmError::new("CALLM requires 68020 or later"));
     }
     let arg_val = match arg {
-        Operand::Immediate(v) => *v as u8,
+        Operand::Immediate(v) => field(*v, 0..=255, "argument count")?,
         _ => return Err(AsmError::new("CALLM first operand must be immediate")),
     };
     let (ea_mode, ea_reg, ea_ext) = encode_ea(ea, "b", pc, CONTROL, cpu)?;
@@ -1038,7 +1051,7 @@ pub fn enc_callm(arg: &Operand, ea: &Operand, pc: u32, cpu: &str) -> Result<Vec<
     // 15-8 are reserved and zero. Shifting it left by 8 put it in the
     // reserved half, so `CALLM #4` encoded the value 1024 instead of 4.
     // Verified against the reference: `callm #4,(a0)` = `06d0 0004`.
-    let mut words = vec![op, arg_val as u16];
+    let mut words = vec![op, arg_val];
     words.extend(ea_ext);
     Ok(words)
 }

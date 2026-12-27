@@ -257,6 +257,11 @@ pub fn enc_movep(src: &Operand, dst: &Operand, size: &str) -> Result<Vec<u16>, A
         4
     };
     let op = 0x0008 | ((data_reg as u16) << 9) | ((op_mode as u16) << 6) | (addr_reg as u16);
+    if !(-0x8000..=0x7FFF).contains(&disp) {
+        return Err(AsmError::new(format!(
+            "MOVEP displacement {disp} is out of range (-32768..32767)"
+        )));
+    }
     Ok(vec![op, (disp as u16)])
 }
 
@@ -301,7 +306,7 @@ pub fn enc_moves(
             "MOVES requires one register and one EA operand",
         ));
     };
-    let ea_allowed = DREG | AREG_IND | APOSTINC | APREDEC | AREG_DISP | AINDEXED | ABSW | ABSL;
+    let ea_allowed = AREG_IND | APOSTINC | APREDEC | AREG_DISP | AINDEXED | ABSW | ABSL;
     let (ea_mode, ea_reg, ea_ext) = encode_ea(ea_ast, size, pc, ea_allowed, cpu)?;
     let op = 0x0E00 | (size_code << 6) | ((ea_mode as u16) << 3) | (ea_reg as u16);
     let mut words = vec![op, reg_word];

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
 
 use m68k_asm::assembler::Assembler;
-use m68k_core::cpu_gate::{MinCpu, check_cpu_at_least, is_68881_instruction, min_cpu_for_mnemonic};
+use m68k_core::cpu_gate::MinCpu;
 use m68k_core::errors::Severity;
 
 use crate::document::Document;
@@ -55,7 +55,7 @@ impl Default for LinterConfig {
 
 /// Compute diagnostics for a document assembled on its own.
 pub fn compute_diagnostics(doc: &Document, config: &LinterConfig) -> Vec<Diagnostic> {
-    let mut diagnostics = lint_lines(doc, config);
+    let mut diagnostics = crate::custom_regs::diagnostics(doc);
 
     // Assemble in memory for everything the per-line pass cannot see:
     // operands, branch distances, expressions, directives. Every error
@@ -117,8 +117,23 @@ pub fn compute_unit_diagnostics(
         .file_overlays
         .get(&main)
         .cloned()
-        .or_else(|| std::fs::read_to_string(&main).ok())
-        .unwrap_or_default();
+        .map_or_else(|| std::fs::read_to_string(&main), Ok);
+    let main_text = match main_text {
+        Ok(text) => text,
+        // Every file is then checked alone, which reports symbols of the
+        // others as undefined: say why.
+        Err(e) => {
+            let message = format!("cannot read the main file {main_name}: {e}");
+            return docs
+                .iter()
+                .map(|(uri, doc)| {
+                    let mut found = compute_diagnostics(doc, config);
+                    found.push(asm_diagnostic(doc, 0, Severity::Warning, message.clone()));
+                    (uri.clone(), found)
+                })
+                .collect();
+        }
+    };
     let assembled = asm.assemble(&main_text).is_ok();
     analyze(&mut asm, assembled, config);
 
@@ -141,7 +156,7 @@ pub fn compute_unit_diagnostics(
             else {
                 return (uri.clone(), compute_diagnostics(doc, config));
             };
-            let mut diagnostics = lint_lines(doc, config);
+            let mut diagnostics = crate::custom_regs::diagnostics(doc);
             for diag in by_file.remove(path).unwrap_or_default() {
                 let line_idx = diag.line_no.unwrap_or(1).saturating_sub(1);
                 diagnostics.push(asm_diagnostic(doc, line_idx, diag.severity, diag.message));
@@ -193,8 +208,9 @@ fn asm_diagnostic(
     message: String,
 ) -> Diagnostic {
     let line_text = doc.lines.get(line_idx).map(|s| s.as_str()).unwrap_or("");
-    let char_start = line_text.len().saturating_sub(line_text.trim_start().len()) as u32;
-    let char_end = line_text.len() as u32;
+    let indent = line_text.len() - line_text.trim_start().len();
+    let char_start = crate::document::byte_to_utf16_col(line_text, indent);
+    let char_end = crate::document::byte_to_utf16_col(line_text, line_text.len());
     let (severity, code) = match severity {
         Severity::Error => (DiagnosticSeverity::ERROR, "ASM_ERR"),
         Severity::Warning => (DiagnosticSeverity::WARNING, "ASM_WARN"),
@@ -220,67 +236,21 @@ fn asm_diagnostic(
     }
 }
 
-/// Fast per-line checks: CPU gating of mnemonics and custom chip
-/// register use.
-fn lint_lines(doc: &Document, config: &LinterConfig) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    let (mut cpu, mut fpu) = (config.cpu, config.fpu);
-
-    for (line_idx, parsed) in doc.parsed_lines.iter().enumerate() {
-        let raw = &parsed.raw;
-        let line_num = line_idx as u32;
-
-        if parsed.mnemonic.is_empty() {
-            continue;
-        }
-
-        // Check CPU-level requirement for mnemonic, under the `MACHINE` and
-        // `FPU` lines above it
-        cpu = crate::timing_hints::cpu_after(parsed, cpu);
-        fpu = crate::timing_hints::fpu_after(parsed, fpu);
-        if let Some(req_cpu) = min_cpu_for_mnemonic(&parsed.mnemonic) {
-            let upper = parsed.mnemonic.to_ascii_uppercase();
-            let coprocessor = is_68881_instruction(&upper);
-            if check_cpu_at_least(cpu.name(), req_cpu).is_err() && !(coprocessor && fpu) {
-                let col_start = raw.to_ascii_lowercase().find(&parsed.mnemonic).unwrap_or(0) as u32;
-                let col_end = col_start + parsed.mnemonic.len() as u32;
-
-                diagnostics.push(Diagnostic {
-                    range: Range {
-                        start: Position {
-                            line: line_num,
-                            character: col_start,
-                        },
-                        end: Position {
-                            line: line_num,
-                            character: col_end,
-                        },
-                    },
-                    severity: Some(DiagnosticSeverity::WARNING),
-                    code: Some(tower_lsp::lsp_types::NumberOrString::String(
-                        "CPU_LEVEL".to_string(),
-                    )),
-                    source: Some("m68k-lsp".to_string()),
-                    message: format!(
-                        "Instruction '{upper}' requires {} or later{} (target is the {})",
-                        req_cpu.name(),
-                        if coprocessor { ", or an FPU" } else { "" },
-                        cpu.name()
-                    ),
-                    ..Default::default()
-                });
-            }
-        }
-    }
-
-    diagnostics.extend(crate::custom_regs::diagnostics(doc));
-    diagnostics
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tower_lsp::lsp_types::Url;
+
+    #[test]
+    fn an_unreadable_main_file_is_reported() {
+        let uri = Url::parse("file:///nowhere/x.s").unwrap();
+        let doc = Document::new(uri.clone(), 1, " nop\n".into());
+        let docs = HashMap::from([(uri.clone(), doc)]);
+        let main = Path::new("/nowhere/main.s");
+        let found = compute_unit_diagnostics(main, &docs, &LinterConfig::default());
+        assert_eq!(found[&uri].len(), 1);
+        assert!(found[&uri][0].message.contains("cannot read the main file"));
+    }
 
     /// An included file checked as part of its main program sees the
     /// includer's symbols; its own faults land on its own lines, and an

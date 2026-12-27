@@ -99,6 +99,7 @@ pub fn generate_relocatable_hunk_exe<F>(
 where
     F: Fn(u32, &[(SectionKind, u32)]) -> Result<Assembler, AsmError>,
 {
+    base.sections.check_bss()?;
     let ordered = hunk_sections(&base.sections, &base.symbols);
     let origin = base.origin();
     let mut relocs: Vec<HunkRelocs> = vec![Vec::new(); ordered.len()];
@@ -332,18 +333,9 @@ fn write_hunk_exe(
         }
 
         let base = section.base_addr();
-        // Reserved size again, so a label pointing into a BSS section's `DS`
-        // space still falls inside the range and keeps its HUNK_SYMBOL entry.
-        let end = base + section.reserved_size() as u32;
         let mut section_symbols: Vec<(&str, u32)> = symbols
             .iter()
-            .filter(|(_, entry)| {
-                entry.defined && entry.section.as_deref() == Some(kind.name())
-                    || (entry.defined
-                        && entry.section.is_none()
-                        && entry.value >= base
-                        && entry.value < end)
-            })
+            .filter(|(_, entry)| entry.defined && entry.section.as_deref() == Some(kind.name()))
             .map(|(name, entry)| (name.as_str(), entry.value))
             .collect();
         // The symbol table is a hash map; without a fixed order the same

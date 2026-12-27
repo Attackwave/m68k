@@ -199,7 +199,8 @@ fn single_dreg(mask: u8) -> u16 {
 
 /// Encode FMOVECR #rom_offset,FPn: load a ROM constant into an FPU register.
 pub fn enc_fmovecr(rom_offset: i64, fpd: u8) -> Result<Vec<u16>, AsmError> {
-    let ext = (2u16 << 13) | (0x7 << 10) | ((fpd as u16) << 7) | ((rom_offset as u16) & 0x7F);
+    let rom_offset = crate::enc_flow::field(rom_offset, 0..=127, "FMOVECR offset")?;
+    let ext = (2u16 << 13) | (0x7 << 10) | ((fpd as u16) << 7) | rom_offset;
     Ok(vec![0xF200, ext])
 }
 
@@ -221,7 +222,7 @@ pub fn enc_fsincos(
         }
         ea_op => {
             let fmt = size.unwrap_or("w");
-            let (mode, reg, ext_words) = encode_ea(ea_op, fmt, ext_pc, ea::DATA, cpu)?;
+            let (mode, reg, ext_words) = encode_ea(ea_op, fmt, ext_pc, fpu_ea(fmt, ea::DATA), cpu)?;
             let ext = (2 << 13) | (fmt_code(size) << 10) | ((sin_dst as u16) << 7) | cmd;
             let mut words = vec![0xF200 | ((mode as u16) << 3) | (reg as u16), ext];
             words.extend(ext_words);
@@ -249,7 +250,7 @@ pub fn enc_fpu_short(
         }
         ea_op => {
             let fmt = size.unwrap_or("w");
-            let (mode, reg, ext_words) = encode_ea(ea_op, fmt, ext_pc, ea::DATA, cpu)?;
+            let (mode, reg, ext_words) = encode_ea(ea_op, fmt, ext_pc, fpu_ea(fmt, ea::DATA), cpu)?;
             let ext = (2u16 << 13) | (fmt_code(size) << 10) | ((fpd as u16) << 7) | cmd;
             let mut words = vec![0xF200 | ((mode as u16) << 3) | (reg as u16), ext];
             words.extend(ext_words);
@@ -429,8 +430,14 @@ pub fn enc_fscc(cc: u16, dst: &Operand, ext_pc: u32, cpu: &str) -> Result<Vec<u1
 pub fn enc_ftrapcc(cc: u16, imm: Option<(i64, &str)>) -> Result<Vec<u16>, AsmError> {
     match imm {
         None => Ok(vec![0xF278 | 4, cc]),
-        Some((val, "l")) => Ok(vec![0xF278 | 3, cc, (val >> 16) as u16, val as u16]),
-        Some((val, _)) => Ok(vec![0xF278 | 2, cc, val as u16]),
+        Some((val, size)) => {
+            let mut words = vec![0xF278 | if size == "l" { 3 } else { 2 }, cc];
+            words.extend(crate::enc_flow::immediate_words(
+                val,
+                if size == "l" { "l" } else { "w" },
+            )?);
+            Ok(words)
+        }
     }
 }
 

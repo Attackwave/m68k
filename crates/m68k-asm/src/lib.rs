@@ -61,6 +61,8 @@ pub mod enc_math;
 pub mod enc_mmu;
 pub mod enc_move;
 pub mod encoder;
+mod expand;
+pub use expand::label_before_call;
 mod extended;
 pub mod gas;
 pub mod ieee695;

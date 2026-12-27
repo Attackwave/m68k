@@ -136,7 +136,8 @@
               "intel-hex",
               "elf",
               "ieee695",
-              "hunk-exe"
+              "hunk-exe",
+              "prg"
             ],
             "default": "hunk-exe"
           },

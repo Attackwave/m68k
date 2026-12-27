@@ -103,6 +103,11 @@ impl Timing {
         Self::range(c, c, format!("≤{c}"), format!("at most {c} cycles"))
     }
 
+    /// Whether `min` is unknown and holds the maximum instead.
+    pub fn is_upper_bound(&self) -> bool {
+        self.label.starts_with('≤')
+    }
+
     /// A minimum, with what it takes to exceed it.
     fn at_least(c: u32, more: &str) -> Self {
         Timing {
@@ -274,7 +279,10 @@ pub fn instruction_timing(
         return mc68000(mnemonic, size, operands);
     }
     let m = mnemonic.to_ascii_lowercase();
-    let size = size.to_ascii_lowercase();
+    let mut size = size.to_ascii_lowercase();
+    if size.is_empty() && fpu_operand_is_word(&m, operands) {
+        size = "w".into();
+    }
     let insn = Insn {
         m: &m,
         size: &size,
@@ -298,6 +306,18 @@ pub fn instruction_timing(
         MinCpu::Mc68040 => mc68040::timing(&insn),
         MinCpu::Mc68060 => mc68060::timing(&insn),
     }
+}
+
+/// Whether the FPU instruction `m` without a size has an operand outside
+/// the FPU that the assembler then takes as a word.
+fn fpu_operand_is_word(m: &str, operands: &[String]) -> bool {
+    let arithmetic = m.starts_with('f')
+        && !matches!(m, "fmovem" | "fmovecr" | "fnop" | "fsave" | "frestore")
+        && !["fb", "fdb", "fs", "ftrap"]
+            .iter()
+            .any(|prefix| is_fp_condition(&m[1..], &prefix[1..]));
+    let in_fpu = |o: &String| o.trim_start().to_ascii_lowercase().starts_with("fp");
+    arithmetic && operands.iter().any(|o| !in_fpu(o))
 }
 
 fn mc68000(mnemonic: &str, size: &str, operands: &[String]) -> Option<Timing> {
@@ -489,10 +509,11 @@ fn mc68000(mnemonic: &str, size: &str, operands: &[String]) -> Option<Timing> {
         "bra" => fixed(10),
         "bsr" => fixed(18),
         _ if is_bcc(&m) => {
-            if size == "w" {
-                Some(Timing::either(10, "taken", 12, "not taken"))
-            } else {
+            // Without a suffix the assembler emits the word form.
+            if matches!(size.as_str(), "b" | "s") {
                 Some(Timing::either(10, "taken", 8, "not taken"))
+            } else {
+                Some(Timing::either(10, "taken", 12, "not taken"))
             }
         }
         _ if is_dbcc(&m) => Some(Timing::range(
@@ -567,7 +588,7 @@ fn mc68000(mnemonic: &str, size: &str, operands: &[String]) -> Option<Timing> {
             10 + ea(0)?.calc(false),
             40 + ea(0)?.calc(false),
             (10 + ea(0)?.calc(false)).to_string(),
-            "without trap; about 40 more when it traps".into(),
+            format!("without trap; {} when it traps", 40 + ea(0)?.calc(false)),
         )),
         "trap" => fixed(34),
         "trapv" => fixed(4),
@@ -1006,7 +1027,18 @@ mod tests {
                 (" jsr -198(a6)", "5"),
                 (" rts", "7"),
                 (" fadd.x fp0,fp1", "3"),
-                (" fdiv.l d0,fp1", "39"),
+                (" fdiv.l d0,fp1", "42"),
+                (" fadd.l d1,fp1", "8"),
+                (" fadd d1,fp1", "8"),
+                (" fadd.s d1,fp1", "5"),
+                (" fadd.x (a0),fp1", "5"),
+                (" fmove.l fp0,(a0)", "4"),
+                (" fmovem.x fp0-fp1,(a0)", "7"),
+                (" fmovem.l (a0),fpcr/fpsr", "7"),
+                (" fmovem.l fpcr/fpsr,(a0)", "5"),
+                (" fsave (a0)", "3"),
+                (" frestore (a0)", "6"),
+                (" trap #1", "19"),
                 (" fsin.x fp0", "-"),
                 (" movep.w d0,4(a0)", "-"),
                 (" pflusha", "33"),

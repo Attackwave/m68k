@@ -44,6 +44,12 @@ impl AsmError {
             file: Some(file.into()),
         }
     }
+
+    /// The same error, located at `line_no` if it has no line yet.
+    pub fn or_line(mut self, line_no: usize) -> Self {
+        self.line_no.get_or_insert(line_no);
+        self
+    }
 }
 
 impl std::error::Error for AsmError {}

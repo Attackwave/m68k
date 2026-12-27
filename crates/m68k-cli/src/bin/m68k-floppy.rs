@@ -381,6 +381,20 @@ fn amiga_write_ops(args: &Args, image: &mut Vec<u8>) -> Result<(), String> {
 
 fn run(args: Args) -> Result<(), String> {
     if has_write_ops(&args) {
+        let other = [
+            (args.fix_bootblock, "--fix-bootblock"),
+            (args.bootblock, "--bootblock"),
+            (args.sector.is_some(), "--sector"),
+            (args.list.is_some(), "--list"),
+            (args.list_all.is_some(), "--list-all"),
+            (args.extract.is_some(), "--extract"),
+            (args.extract_all.is_some(), "--extract-all"),
+        ];
+        if let Some((_, name)) = other.iter().find(|(given, _)| *given) {
+            return Err(format!(
+                "{name} cannot be combined with options that change the image; run it separately"
+            ));
+        }
         return run_write_ops(&args);
     }
 
@@ -451,6 +465,8 @@ fn run(args: Args) -> Result<(), String> {
         let entries = fs.walk("")?;
         let mut files = 0usize;
         let mut dirs = 0usize;
+        let mut unreadable = 0usize;
+        let mut written = std::collections::HashSet::new();
         for (full_path, entry) in entries {
             // Reject path components that would escape the destination
             // directory. AmigaDOS names can legally contain characters
@@ -469,15 +485,28 @@ fn run(args: Args) -> Result<(), String> {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("cannot create '{}': {}", parent.display(), e))?;
                 }
-                let data = fs
-                    .read_file(&entry)
-                    .map_err(|e| format!("cannot read '{}': {}", full_path, e))?;
+                // The other files of a damaged disk are still worth having.
+                let data = match fs.read_file(&entry) {
+                    Ok(data) => data,
+                    Err(e) => {
+                        eprintln!("cannot read '{full_path}': {e}");
+                        unreadable += 1;
+                        continue;
+                    }
+                };
+                // A damaged directory can hold a name twice.
+                if !written.insert(target.clone()) {
+                    return Err(format!("the image holds '{full_path}' more than once"));
+                }
                 std::fs::write(&target, &data)
                     .map_err(|e| format!("cannot write '{}': {}", target.display(), e))?;
                 files += 1;
             }
         }
         eprintln!("extracted {} files and {} directories", files, dirs);
+        if unreadable > 0 {
+            return Err(format!("{unreadable} file(s) could not be read"));
+        }
     } else {
         eprintln!(
             "No action specified; pass --bootblock, --sector TRACK SIDE SECTOR, --list [PATH], --list-all [PATH], --extract PATH, --extract-all DIR, or --fix-bootblock"

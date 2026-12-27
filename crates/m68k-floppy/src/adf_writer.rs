@@ -70,6 +70,13 @@ pub fn fix_bootblock_checksum(image: &mut [u8]) -> Result<(), FloppyError> {
             "image is smaller than one bootblock (1024 bytes)",
         ));
     }
+    // Other image files (extended ADF, IPF, MSA, .st) hold something else in
+    // these bytes.
+    if !image.starts_with(b"DOS") {
+        return Err(FloppyError::new(
+            "not a raw AmigaDOS image (no DOS signature at its start)",
+        ));
+    }
     let mut boot = [0u8; 1024];
     boot.copy_from_slice(&image[..1024]);
     let checksum = compute_bootblock_checksum(&boot);
@@ -109,8 +116,7 @@ pub fn compute_block_checksum(block: &[u8; 512], checksum_offset: usize) -> u32 
     0u32.wrapping_sub(sum)
 }
 
-fn write_bcpl_string(block: &mut [u8; 512], offset: usize, s: &str, max_len: usize) {
-    let bytes = s.as_bytes();
+fn write_bcpl_string(block: &mut [u8; 512], offset: usize, bytes: &[u8], max_len: usize) {
     let len = bytes.len().min(max_len);
     block[offset] = len as u8;
     block[offset + 1..offset + 1 + len].copy_from_slice(&bytes[..len]);
@@ -175,7 +181,12 @@ fn format_empty_disk(size: usize, ffs: bool, disk_name: &str) -> Result<Vec<u8>,
         let ptr = first_bitmap_block + i as u32;
         root[0x13C + i * 4..0x140 + i * 4].copy_from_slice(&ptr.to_be_bytes());
     }
-    write_bcpl_string(&mut root, 0x1B0, disk_name, 30);
+    write_bcpl_string(
+        &mut root,
+        0x1B0,
+        &crate::amigados::to_latin1(disk_name)?,
+        30,
+    );
     root[0x1FC..0x200].copy_from_slice(&(1i32).to_be_bytes()); // sec_type = ST_ROOT
     let checksum = compute_block_checksum(&root, 0x14);
     root[0x14..0x18].copy_from_slice(&checksum.to_be_bytes());
@@ -478,7 +489,7 @@ mod tests {
             header[off..off + 4].copy_from_slice(&block_num.to_be_bytes());
         }
         header[0x144..0x148].copy_from_slice(&(content.len() as u32).to_be_bytes()); // byte_size
-        write_bcpl_string(&mut header, 0x1B0, "hello.txt", 30);
+        write_bcpl_string(&mut header, 0x1B0, b"hello.txt", 30);
         header[0x1F4..0x1F8].copy_from_slice(&root_block_num.to_be_bytes()); // parent
         header[0x1FC..0x200].copy_from_slice(&(-3i32).to_be_bytes()); // sec_type = ST_FILE
         let checksum = compute_block_checksum(&header, 0x14);
@@ -550,5 +561,14 @@ mod tests {
     #[test]
     fn test_ffs_file_round_trip() {
         inject_and_read_back_file(true);
+    }
+
+    #[test]
+    fn fix_bootblock_leaves_other_images_alone() {
+        let mut image = vec![0u8; 2048];
+        image[..8].copy_from_slice(b"UAE-1ADF");
+        let before = image.clone();
+        assert!(fix_bootblock_checksum(&mut image).is_err());
+        assert_eq!(image, before);
     }
 }

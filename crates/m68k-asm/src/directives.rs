@@ -75,6 +75,10 @@ pub struct Section {
     pub order: usize,
     pub origin: u32,
     pub pc: u32,
+    /// The addresses `DS` reserved space at, lowest to highest.
+    pub reserved: Option<(u32, u32)>,
+    /// Whether the current pass has been in this section yet.
+    entered: bool,
     pub instructions: Vec<AssembledInstruction>,
 }
 
@@ -92,6 +96,8 @@ impl Section {
             order,
             origin,
             pc: origin,
+            reserved: None,
+            entered: false,
             instructions: Vec::new(),
         }
     }
@@ -116,19 +122,17 @@ impl Section {
     /// dropped from the output entirely. Any code referencing a label in it
     /// then pointed at nothing.
     pub fn reserved_size(&self) -> usize {
-        let emitted = self.size_bytes();
-        let spanned = self.pc.saturating_sub(self.base_addr()) as usize;
-        emitted.max(spanned)
+        self.end_addr().saturating_sub(self.base_addr()) as usize
     }
 
     /// Whether this section contributes anything to the output: either
     /// emitted instructions or reserved space.
     pub fn is_empty(&self) -> bool {
-        self.instructions.is_empty() && self.pc == self.origin
+        self.instructions.is_empty() && self.reserved.is_none()
     }
 
-    /// Base address of this section's actual content: the lowest `pc` among
-    /// its instructions. Distinct from `origin`, which only reflects an
+    /// Base address of this section's actual content: the lowest address it
+    /// emits or reserves something at. Distinct from `origin`, which only reflects an
     /// explicit `SECTION name,origin` argument and is left stale (at its
     /// `SectionManager::new`/`switch_section` default) if the source instead
     /// used `ORG` to relocate the section's location counter.
@@ -136,8 +140,32 @@ impl Section {
         self.instructions
             .iter()
             .map(|i| i.pc)
+            .chain(self.reserved.map(|(from, _)| from))
             .min()
             .unwrap_or(self.origin)
+    }
+
+    /// The address after the highest one it emits or reserves something at.
+    fn end_addr(&self) -> u32 {
+        self.instructions
+            .iter()
+            .map(|i| i.pc.saturating_add(i.size_bytes() as u32))
+            .chain(self.reserved.map(|(_, to)| to))
+            .max()
+            .unwrap_or(self.origin)
+    }
+
+    /// The source line that emits something other than zeros into a BSS
+    /// section, which has no contents in the file.
+    pub fn line_of_bss_data(&self) -> Option<Option<usize>> {
+        (*self.effective_kind() == SectionKind::Bss)
+            .then(|| {
+                self.instructions
+                    .iter()
+                    .find(|i| i.words.iter().any(|w| *w != 0))
+            })
+            .flatten()
+            .map(|i| i.line_no)
     }
 
     /// Render this section's instructions to bytes, laid out relative to
@@ -297,6 +325,9 @@ impl SectionManager {
                 Section::with_order(kind.clone(), origin, order),
             );
         }
+        if let Some(section) = self.sections.get_mut(&kind) {
+            section.entered = true;
+        }
         self.current_section = Some(kind);
     }
 
@@ -313,7 +344,35 @@ impl SectionManager {
         self.current_section = Some(SectionKind::Text);
         for section in self.sections.values_mut() {
             section.pc = section.origin;
+            section.reserved = None;
+            section.entered = false;
         }
+    }
+
+    /// Record that `DS` reserves `from..to` in the current section.
+    pub fn note_reserved(&mut self, from: u32, to: u32) {
+        if let Some(section) = self.current_section_mut() {
+            let (low, high) = section.reserved.unwrap_or((from, to));
+            section.reserved = Some((low.min(from), high.max(to)));
+        }
+    }
+
+    /// Fail if a BSS section holds data: a file that only stores its length
+    /// would lose it.
+    pub(crate) fn check_bss(&self) -> Result<(), AsmError> {
+        for (kind, section) in self.iter_sections() {
+            if let Some(line_no) = section.line_of_bss_data() {
+                let message = format!(
+                    "section {} is BSS and cannot hold initialised data",
+                    kind.name()
+                );
+                return Err(AsmError {
+                    line_no,
+                    ..AsmError::new(message)
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Place a section (other than the default text section, which follows
@@ -398,6 +457,9 @@ pub fn handle_equ(
     if args.is_empty() {
         return Err(AsmError::with_line("EQU requires a value", line_no));
     }
+    if args.len() > 1 {
+        return Err(AsmError::with_line("EQU takes one value", line_no));
+    }
 
     let value = parse_simple_expr(&args[0], symbols, _pc)
         .map_err(|e| AsmError::with_line(format!("invalid EQU expression: {}", e), line_no))?;
@@ -409,6 +471,7 @@ pub fn handle_equ(
     symbols
         .define(name, value as u32, Some(line_no))
         .map_err(|e| AsmError::with_line(format!("EQU: {}", e.message), line_no))?;
+    symbols.set_constant(name, value, Some(line_no));
 
     Ok(DirectiveResult::none())
 }
@@ -426,6 +489,9 @@ pub fn handle_set(
     if args.is_empty() {
         return Err(AsmError::with_line("SET requires a value", line_no));
     }
+    if args.len() > 1 {
+        return Err(AsmError::with_line("SET takes one value", line_no));
+    }
 
     let value = parse_simple_expr(&args[0], symbols, pc)
         .map_err(|e| AsmError::with_line(format!("invalid SET expression: {}", e), line_no))?;
@@ -442,7 +508,7 @@ pub fn handle_set(
             line_no,
         ));
     }
-    symbols.force_set(name, value as u32, Some(line_no));
+    symbols.set_constant(name, value, Some(line_no));
     symbols.mark_set(name);
 
     Ok(DirectiveResult::none())
@@ -501,7 +567,20 @@ pub fn handle_align_pass1(
         alignment - (pc % alignment)
     };
 
+    check_padding(bytes, line_no)?;
     Ok(DirectiveResult::with_bytes(bytes))
+}
+
+/// Refuse padding no output could hold: `ALIGN` takes a number of bits, so
+/// `ALIGN 30` asks for up to a gigabyte.
+pub(crate) fn check_padding(bytes: u32, line_no: usize) -> Result<(), AsmError> {
+    if u64::from(bytes) > crate::output::MAX_IMAGE_SIZE {
+        return Err(AsmError::with_line(
+            format!("alignment needs {bytes} bytes of padding, more than an image can hold"),
+            line_no,
+        ));
+    }
+    Ok(())
 }
 
 /// Handle ALIGN in pass 2 - generate padding words.
@@ -666,14 +745,12 @@ pub fn handle_section(
             .map_err(|e| AsmError::with_line(format!("invalid SECTION origin: {}", e), line_no))?
             as u32;
 
-        // If section doesn't exist, create with this origin
-        if sections.get_section(&kind).is_none() {
-            sections
-                .sections
-                .insert(kind.clone(), Section::new(kind.clone(), origin));
-        } else if let Some(section) = sections.sections.get_mut(&kind) {
-            section.origin = origin;
-            if section.instructions.is_empty() {
+        // Where the section starts, the first time a pass gets there.
+        let entered = |s: &Section| s.entered || s.pc != s.origin;
+        if !sections.get_section(&kind).is_some_and(entered) {
+            sections.switch_section(kind.clone());
+            if let Some(section) = sections.sections.get_mut(&kind) {
+                section.origin = origin;
                 section.pc = origin;
             }
         }
@@ -723,10 +800,22 @@ pub fn handle_org(
     }
 
     let addr = parse_simple_expr(&args[0], symbols, _pc)
-        .map_err(|e| AsmError::with_line(format!("invalid ORG address: {}", e), line_no))?
-        as u32;
+        .map_err(|e| AsmError::with_line(format!("invalid ORG address: {}", e), line_no))?;
+    let addr = address32(addr, line_no)?;
 
     Ok(DirectiveResult::with_pc(addr))
+}
+
+/// `value` as an address, which has 32 bits.
+pub(crate) fn address32(value: i64, line_no: usize) -> Result<u32, AsmError> {
+    if (-(1i64 << 31)..1i64 << 32).contains(&value) {
+        Ok(value as u32)
+    } else {
+        Err(AsmError::with_line(
+            format!("address {value} does not fit in 32 bits"),
+            line_no,
+        ))
+    }
 }
 
 /// Largest source file INCLUDE reads.
@@ -967,6 +1056,48 @@ pub fn parse_simple_expr(text: &str, symbols: &SymbolTable, pc: u32) -> Result<i
     Ok(value)
 }
 
+/// The value of an expression that does not read the location counter, with
+/// `defined` answering `DEFINED()`; `None` if either is not known.
+pub(crate) fn evaluate_constant(
+    text: &str,
+    symbols: &SymbolTable,
+    defined: impl Fn(&str) -> Option<bool>,
+) -> Option<i64> {
+    let mut tokens = tokenize_expr(text.trim(), 0).ok()?;
+    let elsewhere = tokenize_expr(text.trim(), 1).ok()?;
+    let reads_pc = tokens
+        .iter()
+        .zip(&elsewhere)
+        .any(|pair| matches!(pair, (ExprToken::Num(here), ExprToken::Num(there)) if here != there));
+    if reads_pc {
+        return None;
+    }
+    while let Some(at) = position_of_defined(&tokens) {
+        let ExprToken::Ident(name) = tokens.get(at + 2)? else {
+            return None;
+        };
+        let value = i64::from(defined(name)?);
+        tokens.get(at + 3)?;
+        tokens.splice(at..at + 4, [ExprToken::Num(value)]);
+    }
+    check_nesting(&tokens).ok()?;
+    let mut pos = 0;
+    let value = parse_expr_or(&tokens, &mut pos, symbols).ok()?;
+    (pos == tokens.len()).then_some(value)
+}
+
+/// Whether an expression asks `DEFINED()`.
+pub(crate) fn asks_defined(text: &str) -> bool {
+    tokenize_expr(text, 0).is_ok_and(|tokens| position_of_defined(&tokens).is_some())
+}
+
+fn position_of_defined(tokens: &[ExprToken]) -> Option<usize> {
+    tokens.windows(2).position(|pair| {
+        matches!(pair, [ExprToken::Ident(name), ExprToken::LParen]
+            if name == "DEFINED" || name == "defined")
+    })
+}
+
 /// Expressions are evaluated in 64 bits; a result outside that range is an
 /// error rather than a silently wrapped value.
 fn overflow() -> String {
@@ -1030,8 +1161,12 @@ fn tokenize_expr(text: &str, pc: u32) -> Result<Vec<ExprToken>, String> {
             let quote = ch;
             i += 1;
             let mut s = String::new();
-            while i < chars.len() && chars[i] != quote {
-                if chars[i] == '\\' && i + 1 < chars.len() {
+            while i < chars.len() && (chars[i] != quote || chars.get(i + 1) == Some(&quote)) {
+                if chars[i] == quote {
+                    // A doubled quote stands for one, as in DC.B.
+                    s.push(quote);
+                    i += 1;
+                } else if chars[i] == '\\' && i + 1 < chars.len() {
                     i += 1;
                     match chars[i] {
                         'n' => s.push('\n'),
@@ -1663,10 +1798,7 @@ fn parse_expr_primary(
         }
         ExprToken::Ident(name) => {
             *pos += 1;
-            symbols
-                .resolve(name)
-                .map(|v| v as i64)
-                .map_err(|e| e.message)
+            symbols.resolve_exact(name).map_err(|e| e.message)
         }
         ExprToken::LParen => {
             *pos += 1;

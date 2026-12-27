@@ -39,33 +39,16 @@ pub fn compute_semantic_tokens(doc: &Document) -> SemanticTokens {
 
     for (line_idx, line) in doc.lines.iter().enumerate() {
         let line_num = line_idx as u32;
-        let mut in_quote = false;
-        let mut quote_char = ' ';
-        let mut comment_start: Option<usize> = None;
 
         // Check for full-line comment (* in col 0 or trimmed starts with ;)
         if line.starts_with('*') || line.trim_start().starts_with(';') {
-            raw_tokens.push((line_num, 0, line.len() as u32, LEGEND_TYPE_COMMENT, 0));
+            let len = line.encode_utf16().count() as u32;
+            raw_tokens.push((line_num, 0, len, LEGEND_TYPE_COMMENT, 0));
             continue;
         }
 
-        // Find inline comment position
-        for (i, ch) in line.char_indices() {
-            if in_quote {
-                if ch == quote_char {
-                    in_quote = false;
-                }
-                continue;
-            }
-            if ch == '"' || ch == '\'' {
-                in_quote = true;
-                quote_char = ch;
-            } else if ch == ';' {
-                comment_start = Some(i);
-                break;
-            }
-        }
-
+        let comment_start = m68k_core::tokens::comment_start(line);
+        let first_token = raw_tokens.len();
         let code_len = comment_start.unwrap_or(line.len());
 
         // Tokenize code segment
@@ -166,11 +149,23 @@ pub fn compute_semantic_tokens(doc: &Document) -> SemanticTokens {
         if let Some(c_start) = comment_start {
             raw_tokens.push((
                 line_num,
-                c_start as u32,
-                (line.len() - c_start) as u32,
+                line[..c_start].chars().count() as u32,
+                line[c_start..].chars().count() as u32,
                 LEGEND_TYPE_COMMENT,
                 0,
             ));
+        }
+
+        // The columns above count characters, the protocol UTF-16 units.
+        if line.chars().any(|c| c.len_utf16() > 1) {
+            let units = |chars: u32| -> u32 {
+                let before = line.chars().take(chars as usize);
+                before.map(|c| c.len_utf16() as u32).sum()
+            };
+            for token in &mut raw_tokens[first_token..] {
+                let (start, end) = (units(token.1), units(token.1 + token.2));
+                (token.1, token.2) = (start, end - start);
+            }
         }
     }
 

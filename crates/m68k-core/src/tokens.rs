@@ -75,6 +75,34 @@ fn find_star_comment(line: &str) -> Option<usize> {
     None
 }
 
+/// Byte offset of the comment that ends `line`, its `;` or `*` included.
+pub fn comment_start(line: &str) -> Option<usize> {
+    let mut quote = None;
+    // `char_indices()` gives byte offsets, which slicing needs: a character
+    // count would cut a line with non-ASCII text in the wrong place.
+    let semicolon = line.char_indices().find_map(|(i, ch)| {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == ';' => return Some(i),
+            None => {}
+        }
+        None
+    });
+    // `*` also starts a comment in Motorola syntax, but only where an
+    // operand can't continue: at the start of the line, or after
+    // whitespace that follows a complete operand field. The Amiga system
+    // headers rely on this — `FOO EQU 0    * for assembler's sake`.
+    //
+    // Crucially it must stay a multiply operator when it appears *inside*
+    // an expression (`SIZE EQU WIDTH*HEIGHT`), and `*` alone is also the
+    // "current PC" symbol, so only a `*` preceded by whitespace and
+    // followed by something other than an operand character is treated as
+    // a comment.
+    find_star_comment(&line[..semicolon.unwrap_or(line.len())]).or(semicolon)
+}
+
 /// Split a source line into (label, mnemonic, size, operand_texts).
 ///
 /// Empty operands are dropped; [`split_line_positional`] keeps them.
@@ -111,46 +139,8 @@ enum Operands {
 fn split_line_as(line: &str, mode: Operands) -> (Option<String>, String, String, Vec<String>) {
     let mut line = line.to_string();
 
-    // Remove inline comments (not inside quotes)
-    let mut in_quote = false;
-    let mut quote_char = ' ';
-    let mut comment_pos = None;
-
-    // `char_indices()` (not `chars().enumerate()`) is required here: the
-    // index must be a byte offset for the `line[..pos]` slice below, but
-    // `enumerate()` counts *characters*, which only coincides with the
-    // byte offset for pure-ASCII input. Any multi-byte UTF-8 character
-    // before a `;` would otherwise slice mid-codepoint and panic.
-    for (i, ch) in line.char_indices() {
-        if in_quote {
-            if ch == quote_char {
-                in_quote = false;
-            }
-        } else if ch == '"' || ch == '\'' {
-            in_quote = true;
-            quote_char = ch;
-        } else if ch == ';' {
-            comment_pos = Some(i);
-            break;
-        }
-    }
-
-    if let Some(pos) = comment_pos {
-        line = line[..pos].to_string();
-    }
-
-    // `*` also starts a comment in Motorola syntax, but only where an
-    // operand can't continue: at the start of the line, or after
-    // whitespace that follows a complete operand field. The Amiga system
-    // headers rely on this — `FOO EQU 0    * for assembler's sake`.
-    //
-    // Crucially it must stay a multiply operator when it appears *inside*
-    // an expression (`SIZE EQU WIDTH*HEIGHT`), and `*` alone is also the
-    // "current PC" symbol, so only a `*` preceded by whitespace and
-    // followed by something other than an operand character is treated as
-    // a comment.
-    if let Some(pos) = find_star_comment(&line) {
-        line = line[..pos].to_string();
+    if let Some(pos) = comment_start(&line) {
+        line.truncate(pos);
     }
 
     // Whether the source line began flush left, before trimming — used
@@ -240,7 +230,16 @@ fn split_line_as(line: &str, mode: Operands) -> (Option<String>, String, String,
             // `WORDSUM` is as plausible a symbol: a macro call naming one is
             // indented, a label is not.
             let is_wordsum = mnem == "wordsum" && starts_in_column_1;
-            if is_directive(&mnem) || is_reg_directive || is_wordsum {
+            // An indented first word is a label only where the directive has
+            // an operand (or defines a macro). `call end` is a macro call
+            // that names a label; as a directive it would cut off the rest
+            // of the source without a word.
+            let has_operand = rest_parts
+                .get(1)
+                .is_some_and(|rest| !rest.trim_start().starts_with(','));
+            let is_directive =
+                is_directive(&mnem) && (starts_in_column_1 || has_operand || mnem == "macro");
+            if is_directive || is_reg_directive || is_wordsum {
                 return parse_rest_with_label(rest, Some(parts[0].to_string()), mode);
             }
         }
@@ -502,11 +501,16 @@ pub fn is_local_label(name: &str) -> bool {
 /// concrete spellings are expanded from the condition names here — `bne`
 /// and `dbeq` appear nowhere in the table literally.
 pub fn is_mnemonic(word: &str) -> bool {
-    /// The 16 condition codes, plus the FPU's, as written in source.
+    /// The condition codes of the integer unit, as written in source.
     const CONDITIONS: &[&str] = &[
         "t", "f", "hi", "ls", "cc", "hs", "cs", "lo", "ne", "eq", "vc", "vs", "pl", "mi", "ge",
-        "lt", "gt", "le", "ra", "sr", "or", "un", "or", "ueq", "ogt", "uge", "olt", "ule", "ogl",
-        "ueq", "ngle", "ngl", "nle", "ngt", "nge", "seq", "sne",
+        "lt", "gt", "le",
+    ];
+    /// Those of the FPU.
+    const FPU_CONDITIONS: &[&str] = &[
+        "f", "eq", "ogt", "oge", "olt", "ole", "ogl", "or", "un", "ueq", "ugt", "uge", "ult",
+        "ule", "ne", "t", "sf", "seq", "gt", "ge", "lt", "le", "gl", "gle", "ngle", "ngl", "nle",
+        "nlt", "nge", "ngt", "sne", "st",
     ];
 
     let w = word.to_lowercase();
@@ -522,21 +526,23 @@ pub fn is_mnemonic(word: &str) -> bool {
     }
 
     // Conditional families: <prefix><cc>.
-    for prefix in ["b", "db", "s", "fb", "fdb", "fs", "trap", "ftrap"] {
-        if let Some(cc) = w.strip_prefix(prefix)
-            && CONDITIONS.contains(&cc)
-        {
-            return true;
-        }
+    if matches!(w.as_str(), "bra" | "bsr" | "dbra") {
+        return true;
     }
-
-    false
+    let family = |prefixes: &[&str], conditions: &[&str]| {
+        prefixes
+            .iter()
+            .filter_map(|prefix| w.strip_prefix(prefix))
+            .any(|cc| conditions.contains(&cc))
+    };
+    family(&["b", "db", "s", "trap"], CONDITIONS)
+        || family(&["fb", "fdb", "fs", "ftrap"], FPU_CONDITIONS)
 }
 
 /// MMU, cache and FPU instructions that [`is_mnemonic`]'s table holds only
 /// as a family. Kept apart from it: that one also says which words cannot be
 /// labels, and these stay usable as such.
-fn is_coprocessor_mnemonic(word: &str) -> bool {
+pub fn is_coprocessor_mnemonic(word: &str) -> bool {
     let w = word.to_uppercase();
     match w.as_str() {
         "FMOVE" | "FMOVEM" | "FMOVECR" | "FSINCOS" | "FSAVE" | "FRESTORE" | "FTST" | "FCMP"

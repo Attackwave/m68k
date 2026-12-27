@@ -255,14 +255,22 @@ impl OperandTrait for MemoryIndirectOperand {
                 (false, false) => format!("{target}.w"),
             }
         } else if self.bd_present {
-            // `(bd,An)` with a long bd that would fit a word: without the
-            // suffix it reassembles to the shorter `(d16,An)` mode.
-            let plain_disp =
-                !self.is_indirect && self.base_reg.is_some() && self.index_reg.is_none();
-            if plain_disp && self.bd_long && i16::try_from(self.base_disp).is_ok() {
-                format!("{}.l", format_signed(self.base_disp))
+            // The suffix keeps a displacement its value alone would shorten:
+            // a long one that fits a word, and in `(bd,An,Xn)` a word that
+            // fits the brief format's byte.
+            let disp = format_signed(self.base_disp);
+            let (base, index) = (self.base_reg.is_some(), self.index_reg.is_some());
+            if self.bd_long && (base || index) && i16::try_from(self.base_disp).is_ok() {
+                format!("{disp}.l")
+            } else if !self.bd_long
+                && !self.is_indirect
+                && self.base_reg.as_deref().is_some_and(|base| base != "zpc")
+                && index
+                && i8::try_from(self.base_disp).is_ok()
+            {
+                format!("{disp}.w")
             } else {
-                format_signed(self.base_disp)
+                disp
             }
         } else {
             String::new()

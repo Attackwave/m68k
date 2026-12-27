@@ -152,10 +152,14 @@ pub fn generate_ieee695_sections(sections: &SectionManager, symbols: &SymbolTabl
 
     let parts: Vec<Part> = ordered
         .iter()
-        .map(|(kind, section)| Part {
-            is_code: matches!(kind, SectionKind::Text),
-            base_addr: section.base_addr(),
-            bytes: section.to_bytes(),
+        .map(|(_, section)| {
+            let mut bytes = section.to_bytes();
+            bytes.resize(bytes.len().max(section.reserved_size()), 0);
+            Part {
+                is_code: matches!(section.effective_kind(), SectionKind::Text),
+                base_addr: section.base_addr(),
+                bytes,
+            }
         })
         .collect();
 

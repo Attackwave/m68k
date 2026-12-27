@@ -11,15 +11,15 @@
 
 use crate::amigados::DirEntry;
 use crate::fat12::{
-    ATTR_DIRECTORY, ATTR_VOLUME, ENTRY_SIZE, FIRST_DATA_CLUSTER, Layout, SECTOR_SIZE, entries_in,
-    le16,
+    ATTR_DIRECTORY, ATTR_LONG_NAME, ATTR_VOLUME, ENTRY_SIZE, FIRST_DATA_CLUSTER, Layout,
+    SECTOR_SIZE, entries_in, le16, to_atari,
 };
 use crate::floppy_base::FloppyError;
 
 const ATTR_ARCHIVE: u8 = 0x20;
 const FREE_ENTRY: u8 = 0xE5;
 /// Characters a short name may not contain, besides control characters
-/// and anything outside ASCII.
+/// and anything the Atari's character set lacks.
 const INVALID_NAME_CHARS: &[u8] = b"\"*+,/:;<=>?[\\]| .";
 
 /// A directory: the fixed root area, or a subdirectory's cluster chain.
@@ -49,18 +49,23 @@ fn short_name(name: &str) -> Result<[u8; 11], FloppyError> {
         Some((base, ext)) => (base, ext),
         None => (name, ""),
     };
+    let encode = |part: &str| -> Option<Vec<u8>> {
+        part.chars()
+            .map(to_atari)
+            .map(|b| b.filter(|b| !b.is_ascii_control() && !INVALID_NAME_CHARS.contains(b)))
+            .collect()
+    };
+    let (Some(base), Some(ext)) = (encode(base), encode(ext)) else {
+        return Err(bad());
+    };
     if base.is_empty() || base.len() > 8 || ext.len() > 3 {
         return Err(bad());
     }
-    let valid = |b: &u8| b.is_ascii() && !b.is_ascii_control() && !INVALID_NAME_CHARS.contains(b);
-    if !base.bytes().chain(ext.bytes()).all(|b| valid(&b)) {
-        return Err(bad());
-    }
     let mut field = [b' '; 11];
-    for (dst, src) in field[..8].iter_mut().zip(base.bytes()) {
+    for (dst, src) in field[..8].iter_mut().zip(&base) {
         *dst = src.to_ascii_uppercase();
     }
-    for (dst, src) in field[8..].iter_mut().zip(ext.bytes()) {
+    for (dst, src) in field[8..].iter_mut().zip(&ext) {
         *dst = src.to_ascii_uppercase();
     }
     if field[0] == FREE_ENTRY {
@@ -274,10 +279,20 @@ impl<'a> Fat12Writer<'a> {
             .chunks_exact(ENTRY_SIZE)
             .position(|raw| raw[0] == 0x00 || raw[0] == FREE_ENTRY)
         {
-            return Ok(Slot {
+            let slot = Slot {
                 dir,
                 at: index * ENTRY_SIZE,
-            });
+            };
+            // Taking the slot that ends the directory moves the end on;
+            // what lies behind it need not be zero.
+            if region[slot.at] == 0x00 && slot.at + ENTRY_SIZE < region.len() {
+                let next = Slot {
+                    dir,
+                    at: slot.at + ENTRY_SIZE,
+                };
+                self.write_entry(&next, &[0; ENTRY_SIZE])?;
+            }
+            return Ok(slot);
         }
         let Dir::Chain(first) = dir else {
             return Err(FloppyError::new("root directory is full"));
@@ -354,8 +369,26 @@ impl<'a> Fat12Writer<'a> {
         if first != 0 {
             self.free_chain(first)?;
         }
+        self.free_long_name(&slot)?;
         entry[0] = FREE_ENTRY;
         self.write_entry(&slot, &entry)
+    }
+
+    /// Free the long-name entries stored in front of `slot`: they belong
+    /// to the short name that is about to go.
+    fn free_long_name(&mut self, slot: &Slot) -> Result<(), FloppyError> {
+        let region = self.read_dir(slot.dir)?;
+        let mut at = slot.at;
+        while at >= ENTRY_SIZE {
+            at -= ENTRY_SIZE;
+            let mut entry: [u8; ENTRY_SIZE] = region[at..at + ENTRY_SIZE].try_into().unwrap();
+            if entry[0] == FREE_ENTRY || entry[11] & 0x3F != ATTR_LONG_NAME {
+                break;
+            }
+            entry[0] = FREE_ENTRY;
+            self.write_entry(&Slot { dir: slot.dir, at }, &entry)?;
+        }
+        Ok(())
     }
 
     /// Create the directory at `path`, whose parent must exist. Returns
@@ -396,6 +429,7 @@ impl<'a> Fat12Writer<'a> {
             return Err(FloppyError::new(format!("directory not empty: {}", path)));
         }
         self.free_chain(first)?;
+        self.free_long_name(&slot)?;
         entry[0] = FREE_ENTRY;
         self.write_entry(&slot, &entry)
     }
@@ -412,6 +446,7 @@ impl<'a> Fat12Writer<'a> {
         }
         let name = short_name(to_name)?;
         if from_dir == to_dir {
+            self.free_long_name(&old_slot)?;
             entry[..11].copy_from_slice(&name);
             return self.write_entry(&old_slot, &entry);
         }
@@ -422,6 +457,7 @@ impl<'a> Fat12Writer<'a> {
         moved[..11].copy_from_slice(&name);
         let new_slot = self.free_slot(to_dir)?;
         self.write_entry(&new_slot, &moved)?;
+        self.free_long_name(&old_slot)?;
         entry[0] = FREE_ENTRY;
         self.write_entry(&old_slot, &entry)?;
         if moved[11] & ATTR_DIRECTORY != 0 {
@@ -617,6 +653,41 @@ mod tests {
         // Both FAT copies agree.
         let fat = |n: usize| image[(1 + n * 3) * SECTOR_SIZE..(4 + n * 3) * SECTOR_SIZE].to_vec();
         assert_eq!(fat(0), fat(1));
+    }
+
+    /// The end of a directory moves on with its last entry, long names go
+    /// with their file, and a chain shorter than the file is an error.
+    #[test]
+    fn directory_end_long_names_and_short_chains() {
+        let mut image = format_empty_st_disk("", 2).unwrap();
+        let root = Fat12Writer::mount(&mut image).unwrap().layout.root_start as usize * SECTOR_SIZE;
+        // Leftovers behind the end marker, and a long name before A.TXT.
+        let used = image[root..]
+            .chunks(ENTRY_SIZE)
+            .position(|e| e[0] == 0)
+            .unwrap();
+        let slot = |n: usize| root + (used + n) * ENTRY_SIZE;
+        image[slot(2)..slot(3)].copy_from_slice(&Fat12Writer::entry_bytes(
+            *b"GHOST   TXT",
+            ATTR_ARCHIVE,
+            0,
+            0,
+        ));
+        let mut fs = Fat12Writer::mount(&mut image).unwrap();
+        fs.write_file("a.txt", &[1; 3000]).unwrap();
+        fs.write_file("ä.txt", b"x").unwrap();
+        fs.write_file("b.txt", b"b").unwrap();
+        assert_eq!(walked(&image), ["A.TXT", "ä.TXT", "B.TXT"]);
+        assert_eq!(read_back(&image, "ä.txt").unwrap(), b"x");
+
+        let long = Fat12Writer::entry_bytes(*b"Along name ", ATTR_LONG_NAME, 0, 0);
+        image[slot(1)..slot(2)].copy_from_slice(&long);
+        let mut fs = Fat12Writer::mount(&mut image).unwrap();
+        fs.delete_file("b.txt").unwrap();
+        assert_eq!(image[slot(1)], FREE_ENTRY);
+
+        image[slot(0) + 28..slot(0) + 32].copy_from_slice(&60000u32.to_le_bytes());
+        assert!(read_back(&image, "a.txt").is_err());
     }
 
     #[test]

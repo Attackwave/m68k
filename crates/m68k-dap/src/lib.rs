@@ -51,6 +51,19 @@ const MAX_FRAMES: usize = 32;
 /// only costs the backwards disassembly an extra resync.
 const MAX_INSN_LEN: i64 = 10;
 
+/// What [`Session::wait_reply`] waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// The first answer after connecting.
+    Connect,
+    /// The answer to a request.
+    Reply,
+    /// The stop after a single instruction.
+    Step,
+    /// The stop after a call, which may never return.
+    Call,
+}
+
 pub enum Msg {
     Dap(Value),
     DapClosed,
@@ -141,6 +154,9 @@ pub struct Session<W: Write> {
     labels: HashMap<u32, String>,
     stop_on_entry: bool,
     pausing: bool,
+    /// Where the running step over a call will stop; the editor's own
+    /// breakpoints may come and go there meanwhile.
+    step_target: Option<u32>,
     /// Work that must follow the response: DAP wants the reply to `next`
     /// (or `configurationDone`) before the `stopped` event it leads to.
     after_response: Option<After>,
@@ -167,6 +183,7 @@ impl<W: Write> Session<W> {
             labels: HashMap::new(),
             stop_on_entry: false,
             pausing: false,
+            step_target: None,
             after_response: None,
         }
     }
@@ -191,7 +208,12 @@ impl<W: Write> Session<W> {
                     }
                     match self.after_response.take() {
                         Some(After::Step(kind, by_instruction)) => {
-                            if let Err(e) = self.step(kind, by_instruction) {
+                            // The message that ended the step comes next.
+                            let ending =
+                                |m: &Msg| is_leaving(m) || matches!(m, Msg::Gdb(p) if is_exit(p));
+                            if let Err(e) = self.step(kind, by_instruction)
+                                && !self.deferred.iter().any(ending)
+                            {
                                 self.output(&format!("step failed: {e}\n"));
                                 self.stopped("step");
                             }
@@ -450,7 +472,7 @@ impl<W: Write> Session<W> {
         // The stub answers only once the program has started, which takes
         // an emulator boot.
         self.send_gdb("QStartNoAckMode")?;
-        self.wait_reply(false, CONNECT_TIMEOUT)?;
+        self.wait_reply(Wait::Connect)?;
         // Ack the OK; from here on neither side acks.
         self.gdb
             .as_mut()
@@ -471,18 +493,86 @@ impl<W: Write> Session<W> {
     /// requests arriving meanwhile are queued for the main loop.
     fn request(&mut self, payload: &str) -> Result<String, String> {
         self.send_gdb(payload)?;
-        self.wait_reply(false, REPLY_TIMEOUT)
+        self.wait_reply(Wait::Reply)
     }
 
     /// Like [`Self::request`], but the reply is a stop packet (`S`/`T`).
     fn request_stop(&mut self, payload: &str) -> Result<String, String> {
         self.send_gdb(payload)?;
-        self.wait_reply(true, REPLY_TIMEOUT)
+        self.wait_reply(Wait::Step)
     }
 
-    fn wait_reply(&mut self, want_stop: bool, timeout: Duration) -> Result<String, String> {
-        let deadline = Instant::now() + timeout;
+    /// Answer a `pause` during a step; with the program running in a call,
+    /// stop it.
+    fn pause_step(&mut self, req: &Value, running: bool) -> Result<(), String> {
+        self.pausing = true;
+        if running {
+            self.send_gdb(&format!("vCont;t:{CPU}"))?;
+        }
+        self.respond(req, true, Value::Null, None);
+        Ok(())
+    }
+
+    /// Answer a request that needs no stopped program and must not wait for
+    /// the step in progress to end.
+    fn serve(&mut self, req: &Value) {
+        let command = req["command"].as_str().unwrap_or_default();
+        match self.handle(command, &req["arguments"]) {
+            Ok(body) => self.respond(req, true, body, None),
+            Err(e) => self.respond(req, false, Value::Null, Some(e)),
+        }
+    }
+
+    /// Answer the queued requests a step has to let through.
+    fn serve_queued(&mut self) {
+        let mut at = 0;
+        while at < self.deferred.len() {
+            match &self.deferred[at] {
+                Msg::Dap(req) if needs_no_stop(req) => {
+                    let req = req.clone();
+                    self.deferred.remove(at);
+                    self.serve(&req);
+                }
+                _ => at += 1,
+            }
+        }
+    }
+
+    /// Answer a `pause` that came in while waiting for something else.
+    fn take_pause(&mut self, running: bool) -> Result<(), String> {
+        let is_pause = |m: &Msg| matches!(m, Msg::Dap(req) if req["command"] == "pause");
+        if let Some(at) = self.deferred.iter().position(is_pause)
+            && let Some(Msg::Dap(req)) = self.deferred.remove(at)
+        {
+            self.pause_step(&req, running)?;
+        }
+        Ok(())
+    }
+
+    fn wait_reply(&mut self, wait: Wait) -> Result<String, String> {
+        let want_stop = matches!(wait, Wait::Step | Wait::Call);
+        let deadline = Instant::now()
+            + match wait {
+                Wait::Connect => CONNECT_TIMEOUT,
+                Wait::Call => CALL_TIMEOUT,
+                _ => REPLY_TIMEOUT,
+            };
+        if wait == Wait::Call {
+            self.take_pause(true)?;
+            self.serve_queued();
+        }
         loop {
+            // Serving a request while the program ran queued its stop.
+            if wait == Wait::Call
+                && let Some(at) = (self.deferred.iter())
+                    .position(|m| matches!(m, Msg::Gdb(p) if is_stop(p) && !is_exit(p)))
+                && let Some(Msg::Gdb(packet)) = self.deferred.remove(at)
+            {
+                return Ok(packet);
+            }
+            if wait == Wait::Call && self.deferred.iter().any(is_leaving) {
+                return Err("session ended".into());
+            }
             let timeout = deadline.saturating_duration_since(Instant::now());
             let packet = match self.rx.recv_timeout(timeout) {
                 Ok(Msg::Gdb(p)) => p,
@@ -493,9 +583,19 @@ impl<W: Write> Session<W> {
                 // Pausing is how the editor gets out of a step over a call
                 // that never returns, so it cannot wait in the queue.
                 Ok(Msg::Dap(req)) if req["command"] == "pause" && want_stop => {
-                    self.pausing = true;
-                    self.send_gdb(&format!("vCont;t:{CPU}"))?;
-                    self.respond(&req, true, Value::Null, None);
+                    self.pause_step(&req, wait == Wait::Call)?;
+                    continue;
+                }
+                // Such a call must not keep the adapter and its emulator
+                // alive either.
+                Ok(msg) if wait == Wait::Call && is_leaving(&msg) => {
+                    self.deferred.push_back(msg);
+                    return Err("session ended".into());
+                }
+                Ok(Msg::Dap(req)) if wait == Wait::Call && needs_no_stop(&req) => {
+                    self.serve(&req);
+                    self.take_pause(true)?;
+                    self.serve_queued();
                     continue;
                 }
                 Ok(other) => {
@@ -507,6 +607,9 @@ impl<W: Write> Session<W> {
             };
             if is_output(&packet) {
                 self.output(&hex_to_text(&packet[1..]));
+            } else if want_stop && is_exit(&packet) {
+                self.deferred.push_back(Msg::Gdb(packet));
+                return Err("the program ended".into());
             } else if is_stop(&packet) != want_stop {
                 self.deferred.push_back(Msg::Gdb(packet));
             } else if packet.len() == 3 && packet.starts_with('E') {
@@ -580,10 +683,13 @@ impl<W: Write> Session<W> {
         }
     }
 
-    fn stop_reason(&self, packet: &str) -> &'static str {
+    fn stop_reason(&mut self, packet: &str) -> &'static str {
         if self.pausing {
             "pause"
         } else if packet.contains("swbreak") || packet.starts_with("T05") {
+            "breakpoint"
+        } else if self.pc().is_ok_and(|pc| self.has_breakpoint(pc)) {
+            // Some stubs report a breakpoint as a bare S05 as well.
             "breakpoint"
         } else {
             // The UAE stub reports unmasked CPU exceptions as a bare S05.
@@ -602,24 +708,46 @@ impl<W: Write> Session<W> {
     /// Returns the stop packet, and whether something other than the step
     /// itself stopped the CPU (a breakpoint or exception inside the call).
     fn step_instruction(&mut self, over: bool) -> Result<(String, bool), String> {
-        let pc = self.pc()?;
+        let registers = self.registers()?;
+        let pc = *registers.get(17).ok_or("short register reply")?;
+        let sp = registers[15];
         let (mnemonic, len) = self.instruction_at(pc)?;
-        if over && disasm::is_call(&mnemonic) {
-            let ret = pc + len;
-            self.request(&format!("Z0,{ret:x}"))?;
-            self.resume()?;
-            // A call may run for as long as it likes; `pause` still gets through.
-            let packet = self.wait_reply(true, CALL_TIMEOUT);
-            self.request(&format!("z0,{ret:x}"))?;
-            let packet = packet?;
-            let interrupted = self.pc()? != ret;
-            return Ok((packet, interrupted));
+        if !(over && disasm::is_call(&mnemonic)) {
+            let packet = self.request_stop(&format!("vCont;s:{CPU}"))?;
+            return Ok((packet, false));
         }
-        let packet = self.request_stop(&format!("vCont;s:{CPU}"))?;
-        Ok((packet, false))
+        let ret = pc + len;
+        loop {
+            // The stub keeps one breakpoint per address: taking ours away
+            // would take the user's on that line with it.
+            if !self.has_breakpoint(ret) {
+                self.request(&format!("Z0,{ret:x}"))?;
+            }
+            self.step_target = Some(ret);
+            self.resume()?;
+            // A call may run for as long as it likes; `pause` and changes
+            // to the breakpoints still get through.
+            let stopped = self.wait_reply(Wait::Call);
+            self.step_target = None;
+            let packet = stopped?;
+            let own = !self.has_breakpoint(ret);
+            if own {
+                self.request(&format!("z0,{ret:x}"))?;
+            }
+            let registers = self.registers()?;
+            let returned = registers.get(17) == Some(&ret);
+            // A recursive call came back to the same place, further down the
+            // stack than the one stepped over.
+            if own && returned && registers[15] < sp && !self.pausing {
+                self.request_stop(&format!("vCont;s:{CPU}"))?;
+                continue;
+            }
+            return Ok((packet, !returned));
+        }
     }
 
     fn step(&mut self, kind: Step, by_instruction: bool) -> Result<(), String> {
+        self.pausing = false;
         let start = self.pc()?;
         let start_line = self
             .program
@@ -632,6 +760,13 @@ impl<W: Write> Session<W> {
                 matches!(self.instruction_at(pc)?.0.as_str(), "rts" | "rte" | "rtr")
             };
             let (packet, interrupted) = self.step_instruction(kind != Step::Into)?;
+            self.take_pause(false)?;
+            self.serve_queued();
+            if self.pausing {
+                self.pausing = false;
+                reason = "pause";
+                break;
+            }
             if interrupted || !is_stop(&packet) {
                 reason = "breakpoint";
                 break;
@@ -658,29 +793,44 @@ impl<W: Write> Session<W> {
 
     // ----- inspection -----------------------------------------------------
 
+    /// Whether the user has a breakpoint at `addr`.
+    fn has_breakpoint(&self, addr: u32) -> bool {
+        self.instruction_breakpoints.contains(&addr)
+            || self.breakpoints.values().any(|b| b.contains(&addr))
+    }
+
+    /// Remove a breakpoint from the stub, unless another of the user's
+    /// breakpoints or the running step needs it.
+    fn clear_breakpoint(&mut self, addr: u32) {
+        if !self.has_breakpoint(addr) && self.step_target != Some(addr) {
+            self.request(&format!("z0,{addr:x}")).ok();
+        }
+    }
+
     fn set_breakpoints(&mut self, args: &Value) -> Result<Value, String> {
         let path = args["source"]["path"]
             .as_str()
             .unwrap_or_default()
             .to_string();
         for addr in self.breakpoints.remove(&path).unwrap_or_default() {
-            self.request(&format!("z0,{addr:x}")).ok();
+            self.clear_breakpoint(addr);
         }
         let mut result = Vec::new();
         let mut addrs = Vec::new();
         for bp in args["breakpoints"].as_array().into_iter().flatten() {
             let line = bp["line"].as_u64().unwrap_or(0) as u32;
-            match self.program.address_of(&path, line) {
-                Some((addr, actual)) if self.request(&format!("Z0,{addr:x}")).is_ok() => {
-                    addrs.push(addr);
-                    result.push(json!({ "verified": true, "line": actual }));
-                }
-                _ => result.push(json!({
-                    "verified": false,
-                    "line": line,
-                    "message": "no code at or after this line",
-                })),
-            }
+            let refused =
+                |message: String| json!({ "verified": false, "line": line, "message": message });
+            result.push(match self.program.address_of(&path, line) {
+                Some((addr, actual)) => match self.request(&format!("Z0,{addr:x}")) {
+                    Ok(_) => {
+                        addrs.push(addr);
+                        json!({ "verified": true, "line": actual })
+                    }
+                    Err(e) => refused(format!("not set: {e}")),
+                },
+                None => refused("no code at or after this line".into()),
+            });
         }
         self.breakpoints.insert(path, addrs);
         Ok(json!({ "breakpoints": result }))
@@ -749,7 +899,7 @@ impl<W: Write> Session<W> {
 
     fn set_instruction_breakpoints(&mut self, args: &Value) -> Result<Value, String> {
         for addr in std::mem::take(&mut self.instruction_breakpoints) {
-            self.request(&format!("z0,{addr:x}")).ok();
+            self.clear_breakpoint(addr);
         }
         let mut result = Vec::new();
         for bp in args["breakpoints"].as_array().into_iter().flatten() {
@@ -1028,6 +1178,28 @@ impl<W: Write> Session<W> {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// Whether a request can be answered while the program runs.
+fn needs_no_stop(req: &Value) -> bool {
+    matches!(
+        req["command"].as_str(),
+        Some("setBreakpoints" | "setInstructionBreakpoints" | "threads")
+    )
+}
+
+/// Whether a packet reports the end of the program.
+fn is_exit(packet: &str) -> bool {
+    packet.starts_with(['W', 'X'])
+}
+
+/// Whether the session ends with this message.
+fn is_leaving(msg: &Msg) -> bool {
+    match msg {
+        Msg::DapClosed | Msg::GdbClosed => true,
+        Msg::Dap(req) => req["command"] == "disconnect",
+        Msg::Gdb(_) => false,
     }
 }
 

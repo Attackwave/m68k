@@ -819,3 +819,25 @@ fn rept_closes_at_endm_as_well_as_endr() {
         );
     }
 }
+
+/// `LEA` starts at its absolute size and shrinks while the branches grow, so
+/// a branch over many of them was judged by a distance that no longer holds.
+#[test]
+fn branches_over_code_that_shrinks_become_short() {
+    let source = format!(" bra end\nv:{}end: rts\n", " lea v,a0\n".repeat(25));
+    let (bytes, _) = assemble_with_symbols(&source, true).unwrap();
+    assert_eq!(bytes[..2], [0x60, 100]);
+    assert_eq!(bytes.len(), 2 + 25 * 4 + 2);
+}
+
+/// Each branch reaches just far enough until the next one grows.
+#[test]
+fn long_chains_of_growing_branches_settle() {
+    let mut source = String::new();
+    for i in 0..300 {
+        source += &format!("l{i}: bra l{}\n ds.b 122\n", i + 2);
+    }
+    source += "l300: nop\n ds.b 126\nl301: rts\n";
+    let (bytes, _) = assemble_with_symbols(&source, true).unwrap();
+    assert!(bytes.len() > 300 * 124);
+}

@@ -1,8 +1,9 @@
 //! Document state management, line indexing, and token position resolution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tower_lsp::lsp_types::{Position, Range, Url};
 
+use m68k_asm::label_before_call;
 use m68k_core::tokens::{is_local_label, is_mnemonic, is_valid_ident, split_line};
 
 /// The semantic classification of a word under the cursor.
@@ -45,7 +46,10 @@ pub struct ParsedSourceLine {
 pub struct SymbolDef {
     pub name: String,
     pub line_idx: usize,
+    /// Byte offset of the name in its line.
     pub character: usize,
+    /// Start and end of the name in the line, as LSP counts columns.
+    pub columns: (u32, u32),
     pub kind: SymbolDefKind,
     pub value_str: Option<String>,
 }
@@ -130,15 +134,35 @@ impl Document {
         self.scopes.clear();
 
         let mut current_global_label: Option<String> = None;
+        // The label before a macro definition: its body belongs to the calls.
+        let mut outside_macro: Option<Option<String>> = None;
+        let macro_names = macro_names(&self.text);
 
         for (idx, raw_line) in self.lines.iter().enumerate() {
-            let (label, mnemonic, size, operands) = split_line(raw_line);
+            let (label, mnemonic, size, operands) =
+                match label_before_call(raw_line, |name| macro_names.contains(name)) {
+                    Some(end) => split_line(&format!("{}:{}", &raw_line[..end], &raw_line[end..])),
+                    None => split_line(raw_line),
+                };
+            if mnemonic == "macro" {
+                outside_macro.get_or_insert_with(|| current_global_label.clone());
+            } else if mnemonic == "endm"
+                && let Some(label) = outside_macro.take()
+            {
+                current_global_label = label;
+            }
 
             if let Some(ref lbl) = label {
                 let char_idx = raw_line.find(lbl).unwrap_or(0);
                 let is_local = is_local_label(lbl);
 
-                if !is_local {
+                // What names a value or a macro is no address: the labels
+                // below it still belong to the global label above.
+                let names_a_value = matches!(
+                    mnemonic.as_str(),
+                    "equ" | "=" | "set" | "rs" | "equr" | "reg" | "macro"
+                );
+                if !is_local && !names_a_value {
                     current_global_label = Some(lbl.clone());
                 }
                 let qualified_name = local_key(current_global_label.as_deref(), lbl);
@@ -163,6 +187,10 @@ impl Document {
                     name: lbl.clone(),
                     line_idx: idx,
                     character: char_idx,
+                    columns: (
+                        byte_to_utf16_col(raw_line, char_idx),
+                        byte_to_utf16_col(raw_line, char_idx + lbl.len()),
+                    ),
                     kind: sym_kind,
                     value_str,
                 };
@@ -230,8 +258,16 @@ impl Document {
             return None;
         }
 
-        let word: String = chars[start..end].iter().collect();
+        let mut word: String = chars[start..end].iter().collect();
         let parsed = self.parsed_lines.get(line_idx)?;
+        // `Foo.w` is the symbol `Foo` with an address size.
+        if let Some((name, "b" | "w" | "l" | "B" | "W" | "L")) = word.rsplit_once('.')
+            && self.lookup(&word, line_idx).is_none()
+            && self.lookup(name, line_idx).is_some()
+        {
+            word = name.to_string();
+            end -= 2;
+        }
 
         let kind = self.classify_word(&word, parsed);
 
@@ -296,9 +332,18 @@ impl Document {
     }
 }
 
-/// Check if a lowercase string is a 68k register name.
+/// The names of the macros defined in `source`, in lower case.
+pub(crate) fn macro_names(source: &str) -> HashSet<String> {
+    source
+        .lines()
+        .map(split_line)
+        .filter(|(_, mnemonic, ..)| mnemonic == "macro")
+        .filter_map(|(label, ..)| Some(label?.to_lowercase()))
+        .collect()
+}
+
 /// Key of `name` in [`Document::symbols`] within the scope of `global`.
-fn local_key(global: Option<&str>, name: &str) -> String {
+pub(crate) fn local_key(global: Option<&str>, name: &str) -> String {
     match global {
         Some(global) if is_local_label(name) => {
             format!("{global}@{}", name.trim_start_matches('.'))
@@ -307,6 +352,7 @@ fn local_key(global: Option<&str>, name: &str) -> String {
     }
 }
 
+/// Check if a lowercase string is a 68k register name.
 pub fn is_register(s: &str) -> bool {
     matches!(
         s,

@@ -68,10 +68,13 @@ fn width(s: &str) -> Width {
     if s.ends_with(".l") {
         return Width::Long;
     }
-    let digits = s.strip_suffix(".w").unwrap_or(s);
-    let (negative, digits) = match digits.strip_prefix('-') {
+    // With the PC as base the number is the target, however far up it lies.
+    if s.ends_with(".w") {
+        return Width::Word;
+    }
+    let (negative, digits) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
-        None => (false, digits),
+        None => (false, s),
     };
     match parse_number(digits) {
         Some(0) if s == "0" => Width::Null,
@@ -259,6 +262,7 @@ mod tests {
         assert_eq!(full("($12345,a0)").bd, Width::Long);
         assert_eq!(full("(4.l,a0)").bd, Width::Long);
         assert!(full("(label.w,pc,d0.w)").pc);
+        assert_eq!(full("($12345.w,pc,d0.w)").bd, Width::Word);
         assert!(!full("(d1.l*8)").based);
         assert_eq!(
             full("([4,a0],d1.w*4,8)").indirect,

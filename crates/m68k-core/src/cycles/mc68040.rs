@@ -275,7 +275,11 @@ pub(super) fn timing(i: &Insn) -> Option<Timing> {
             ))
         }
         "chk" => table(&CHK, 0),
-        "chk2" => table(&CHK2, 0),
+        "chk2" => {
+            // One clock more for an address register.
+            let more = u32::from(i.mode(1)? == Mode::Simple(Ea::An));
+            simple(look(&CHK2, i.mode(0)?)?.plus(more, more))
+        }
         "cmp2" => table(&CMP2, 0),
         "cas" => table(&CAS, 2),
         "cas2" => Some(Timing::either(56, "if equal", 51, "if not")),
@@ -322,7 +326,7 @@ pub(super) fn timing(i: &Insn) -> Option<Timing> {
         "rte" => simple(st(2, 0, 13)),
         "trap" | "illegal" => simple(st(16, 0, 16)),
         "trapv" => Some(Timing::either(5, "without trap", 19, "when it traps")),
-        "trapf" => simple(st(5, 0, 5)),
+        "trapf" => simple(st(1, 0, 1)),
         _ if i.m.strip_prefix("trap").is_some_and(super::is_condition) => {
             Some(Timing::either(5, "without trap", 19, "when it traps"))
         }
@@ -333,7 +337,7 @@ pub(super) fn timing(i: &Insn) -> Option<Timing> {
         "cinvl" | "cinva" => Some(Timing::at_least(9, "until the bus is idle")),
         "cinvp" => Some(Timing::at_least(266, "until the bus is idle")),
         "cpushl" => Some(Timing::at_least(6, "with dirty data to write back")),
-        "cpushp" => Some(Timing::at_least(267, "with dirty data to write back")),
+        "cpushp" | "cpusha" => Some(Timing::at_least(267, "with dirty data to write back")),
         _ => fpu(i),
     }
 }

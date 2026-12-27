@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::RwLock;
 
-use tower_lsp::jsonrpc::Result;
+use tower_lsp::jsonrpc::{Error, Result};
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
@@ -15,8 +15,9 @@ use crate::diagnostics::{LinterConfig, compute_diagnostics, compute_unit_diagnos
 use crate::document::Document;
 use crate::formatting::compute_formatting;
 use crate::hover::compute_hover;
-use crate::references::compute_references;
-use crate::rename::{compute_rename, prepare_rename};
+use crate::program::Programs;
+use crate::references::references_in;
+use crate::rename::{prepare_rename_in, rename_in};
 use crate::semantic_tokens::{compute_semantic_tokens, get_semantic_tokens_legend};
 use crate::signature::compute_signature_help;
 use crate::symbols::compute_document_symbols;
@@ -54,6 +55,21 @@ impl Backend {
         Ok(docs
             .get(&params.text_document.uri)
             .map(|doc| cycle_sum(doc, params.start_line, params.end_line, cpu)))
+    }
+
+    /// Run `f` on a document and the programs it may be part of. Those are
+    /// read from disk, so the work stays off the executor.
+    async fn with_programs<T: Send + 'static>(
+        &self,
+        uri: &Url,
+        f: impl FnOnce(&Document, &Programs) -> T + Send + 'static,
+    ) -> Option<T> {
+        let doc = self.documents.read().await.get(uri).cloned()?;
+        let open = self.documents.read().await.clone();
+        let config = self.config.read().await.clone();
+        tokio::task::spawn_blocking(move || f(&doc, &Programs::read(&open, &config)))
+            .await
+            .ok()
     }
 
     async fn validate_document(&self, uri: &Url) {
@@ -102,6 +118,7 @@ impl LanguageServer for Backend {
             && let Ok(root_path) = root_uri.to_file_path()
         {
             let mut ws = self.workspace.write().await;
+            ws.root = Some(root_path.clone());
             ws.add_include_dir(root_path.clone());
             ws.add_include_dir(root_path.join("include"));
             ws.add_include_dir(root_path.join("includes"));
@@ -223,6 +240,17 @@ impl LanguageServer for Backend {
 
         let mut ws = self.workspace.write().await;
         ws.remove_document(&uri);
+        drop((docs, ws));
+        // The client keeps what it was last sent.
+        self.client.publish_diagnostics(uri, Vec::new(), None).await;
+        // Files checked as part of the main program now see this one as it
+        // is on disk.
+        let other = self.documents.read().await.keys().next().cloned();
+        if let Some(other) = other
+            && self.config.read().await.main_file.is_some()
+        {
+            self.validate_document(&other).await;
+        }
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
@@ -285,12 +313,11 @@ impl LanguageServer for Backend {
         let pos = params.text_document_position.position;
         let include_decl = params.context.include_declaration;
 
-        let docs = self.documents.read().await;
-        if let Some(doc) = docs.get(&uri) {
-            Ok(Some(compute_references(doc, pos, include_decl)))
-        } else {
-            Ok(None)
-        }
+        Ok(self
+            .with_programs(&uri, move |doc, programs| {
+                references_in(doc, &programs.around(doc), pos, include_decl)
+            })
+            .await)
     }
 
     async fn prepare_rename(
@@ -300,13 +327,12 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri;
         let pos = params.position;
 
-        let docs = self.documents.read().await;
-        if let Some(doc) = docs.get(&uri)
-            && let Some(range) = prepare_rename(doc, pos)
-        {
-            return Ok(Some(PrepareRenameResponse::Range(range)));
-        }
-        Ok(None)
+        let range = self
+            .with_programs(&uri, move |doc, programs| {
+                prepare_rename_in(doc, &programs.around(doc), pos)
+            })
+            .await;
+        Ok(range.flatten().map(PrepareRenameResponse::Range))
     }
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
@@ -314,12 +340,13 @@ impl LanguageServer for Backend {
         let pos = params.text_document_position.position;
         let new_name = params.new_name;
 
-        let docs = self.documents.read().await;
-        if let Some(doc) = docs.get(&uri) {
-            Ok(compute_rename(doc, pos, &new_name))
-        } else {
-            Ok(None)
-        }
+        let root = self.workspace.read().await.root.clone();
+        let edit = self
+            .with_programs(&uri, move |doc, programs| {
+                rename_in(doc, programs, root.as_deref(), pos, &new_name)
+            })
+            .await;
+        edit.unwrap_or(Ok(None)).map_err(Error::invalid_params)
     }
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {

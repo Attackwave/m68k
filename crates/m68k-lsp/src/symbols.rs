@@ -26,21 +26,21 @@ pub fn compute_document_symbols(doc: &Document) -> DocumentSymbolResponse {
             range: Range {
                 start: Position {
                     line: sym.line_idx as u32,
-                    character: sym.character as u32,
+                    character: sym.columns.0,
                 },
                 end: Position {
                     line: sym.line_idx as u32,
-                    character: (sym.character + sym.name.len()) as u32,
+                    character: sym.columns.1,
                 },
             },
             selection_range: Range {
                 start: Position {
                     line: sym.line_idx as u32,
-                    character: sym.character as u32,
+                    character: sym.columns.0,
                 },
                 end: Position {
                     line: sym.line_idx as u32,
-                    character: (sym.character + sym.name.len()) as u32,
+                    character: sym.columns.1,
                 },
             },
             children: None,

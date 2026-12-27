@@ -19,7 +19,7 @@ pub(crate) const SECTOR_SIZE: usize = 512;
 pub(crate) const ENTRY_SIZE: usize = 32;
 pub(crate) const ATTR_DIRECTORY: u8 = 0x10;
 pub(crate) const ATTR_VOLUME: u8 = 0x08;
-const ATTR_LONG_NAME: u8 = 0x0F;
+pub(crate) const ATTR_LONG_NAME: u8 = 0x0F;
 pub(crate) const FIRST_DATA_CLUSTER: u32 = 2;
 const END_OF_CHAIN: u32 = 0xFF8;
 
@@ -161,6 +161,30 @@ pub(crate) fn le16(block: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([block[at], block[at + 1]])
 }
 
+/// Codes $80-$FF of the Atari ST character set.
+const ATARI_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥ßƒáíóúñÑªº¿⌐¬½¼¡«»\
+     ãõØøœŒÀÃÕ¨´†¶©®™ĳĲאבגדהוזחטיכלמנסעפצקרשתןךםףץ§∧∞\
+     αβΓπΣσµτΦΘΩδ∮ϕ∈∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²³¯";
+
+/// Text in the Atari ST character set.
+fn from_atari(bytes: &[u8]) -> String {
+    let high = |b: u8| ATARI_HIGH.chars().nth(b as usize - 0x80);
+    bytes
+        .iter()
+        .map(|&b| if b < 0x80 { Some(b as char) } else { high(b) })
+        .map(|c| c.unwrap_or('\u{FFFD}'))
+        .collect()
+}
+
+/// The code of `c` in the Atari ST character set.
+pub(crate) fn to_atari(c: char) -> Option<u8> {
+    if c.is_ascii() {
+        return Some(c as u8);
+    }
+    let at = ATARI_HIGH.chars().position(|h| h == c)?;
+    u8::try_from(at + 0x80).ok()
+}
+
 /// The directory entries of a region: the root directory's sectors, or a
 /// subdirectory's cluster chain. Deleted, long-name, volume-label and
 /// `.`/`..` entries are skipped.
@@ -176,16 +200,17 @@ pub(crate) fn entries_in(region: &[u8]) -> Vec<DirEntry> {
         if attr & ATTR_LONG_NAME == ATTR_LONG_NAME || attr & ATTR_VOLUME != 0 {
             continue;
         }
-        let base = String::from_utf8_lossy(&raw[0..8]).trim_end().to_string();
-        let ext = String::from_utf8_lossy(&raw[8..11]).trim_end().to_string();
+        // $05 stands in for a leading $E5, which would mean "deleted".
+        let mut name = [0u8; 11];
+        name.copy_from_slice(&raw[..11]);
+        if name[0] == 0x05 {
+            name[0] = 0xE5;
+        }
+        let base = from_atari(&name[..8]).trim_end().to_string();
+        let ext = from_atari(&name[8..]).trim_end().to_string();
         if base == "." || base == ".." {
             continue;
         }
-        // $05 stands in for a leading $E5, which would mean "deleted".
-        let base = match base.strip_prefix('\u{5}') {
-            Some(rest) => format!("\u{e5}{rest}"),
-            None => base,
-        };
         let name = if ext.is_empty() {
             base
         } else {
@@ -295,6 +320,14 @@ impl<'a> Fat12<'a> {
             return Err(FloppyError::new(format!("is a directory: {}", entry.name)));
         }
         let mut data = self.read_chain(entry.block)?;
+        if data.len() < entry.size as usize {
+            return Err(FloppyError::new(format!(
+                "{}: the cluster chain holds {} of {} bytes",
+                entry.name,
+                data.len(),
+                entry.size
+            )));
+        }
         data.truncate(entry.size as usize);
         Ok(data)
     }

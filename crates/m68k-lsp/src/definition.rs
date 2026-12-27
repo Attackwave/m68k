@@ -24,11 +24,11 @@ pub fn compute_definition(
             range: Range {
                 start: Position {
                     line: sym.line_idx as u32,
-                    character: sym.character as u32,
+                    character: sym.columns.0,
                 },
                 end: Position {
                     line: sym.line_idx as u32,
-                    character: (sym.character + sym.name.len()) as u32,
+                    character: sym.columns.1,
                 },
             },
         };
@@ -42,11 +42,11 @@ pub fn compute_definition(
             range: Range {
                 start: Position {
                     line: m.line_idx as u32,
-                    character: m.character as u32,
+                    character: m.columns.0,
                 },
                 end: Position {
                     line: m.line_idx as u32,
-                    character: (m.character + m.name.len()) as u32,
+                    character: m.columns.1,
                 },
             },
         };

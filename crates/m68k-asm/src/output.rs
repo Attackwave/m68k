@@ -625,13 +625,15 @@ pub fn generate_elf(
         return Vec::new();
     };
     generate_elf_from_parts(
-        &[(
-            ".text".to_string(),
-            "text".to_string(),
-            SHF_ALLOC | SHF_EXECINSTR,
-            text_addr,
-            text_bytes,
-        )],
+        &[ElfPart {
+            name: ".text".to_string(),
+            section: "text".to_string(),
+            flags: SHF_ALLOC | SHF_EXECINSTR,
+            addr: text_addr,
+            nobits: false,
+            size: text_bytes.len() as u32,
+            data: text_bytes,
+        }],
         symbols,
     )
 }
@@ -655,54 +657,46 @@ pub fn generate_elf_sections(
         .filter(|(_, s)| !s.is_empty())
         .collect();
 
-    let parts: Vec<(String, String, u32, u32, Vec<u8>)> = ordered
+    let parts: Vec<ElfPart> = ordered
         .iter()
         .map(|(kind, section)| {
-            let flags = match kind {
-                SectionKind::Text => SHF_ALLOC | SHF_EXECINSTR,
-                SectionKind::Bss | SectionKind::Data | SectionKind::Named(_) => {
-                    SHF_ALLOC | SHF_WRITE
-                }
-            };
+            let effective = section.effective_kind();
             // ELF section-name convention: leading dot (`.text`/`.data`/`.bss`),
             // distinct from `SectionKind::name()`'s bare form used for SECTION
             // directive parsing and for `SymbolEntry::section` matching.
-            (
-                format!(".{}", kind.name()),
-                kind.name().to_string(),
-                flags,
-                section.base_addr(),
-                section.to_bytes(),
-            )
+            ElfPart {
+                name: format!(".{}", kind.name()),
+                section: kind.name().to_string(),
+                flags: match effective {
+                    SectionKind::Text => SHF_ALLOC | SHF_EXECINSTR,
+                    _ => SHF_ALLOC | SHF_WRITE,
+                },
+                addr: section.base_addr(),
+                nobits: *effective == SectionKind::Bss && section.line_of_bss_data().is_none(),
+                size: section.reserved_size() as u32,
+                data: section.to_bytes(),
+            }
         })
         .collect();
 
     generate_elf_from_parts(&parts, symbols)
 }
 
-/// Look up which section (by address range) a symbol value falls into, for
-/// `st_shndx`. Returns `None` if the value doesn't fall in any known range
-/// (e.g. an `EQU` constant unrelated to code/data placement) — such symbols
-/// are emitted as `SHN_ABS`.
-///
-/// This is a fallback for symbols with no recorded `SymbolEntry::section`
-/// (e.g. `EQU`/`SET` constants, which the assembler doesn't associate with a
-/// section). For symbols defined by a label, `generate_elf_from_parts`
-/// resolves the section by name instead, which is exact and doesn't suffer
-/// from the ambiguity this heuristic has when sections share overlapping
-/// address ranges (most commonly when no `ORG` is used and every section
-/// defaults to the same base address).
-fn section_index_for_value(bounds: &[(u32, u32)], value: u32) -> Option<u16> {
-    bounds
-        .iter()
-        .position(|(start, end)| value >= *start && value < *end)
-        .map(|i| (i + 1) as u16) // +1: section 0 is the mandatory SHT_NULL entry
+/// One section of an ELF file.
+struct ElfPart {
+    name: String,
+    /// The assembler's name for the section, as in `SymbolEntry::section`.
+    section: String,
+    flags: u32,
+    addr: u32,
+    /// Only reserves space; the file holds no bytes of it.
+    nobits: bool,
+    /// Size including space reserved after the last emitted byte.
+    size: u32,
+    data: Vec<u8>,
 }
 
-fn generate_elf_from_parts(
-    parts: &[(String, String, u32, u32, Vec<u8>)],
-    symbols: &crate::assembler::SymbolTable,
-) -> Vec<u8> {
+fn generate_elf_from_parts(parts: &[ElfPart], symbols: &crate::assembler::SymbolTable) -> Vec<u8> {
     if parts.is_empty() {
         return Vec::new();
     }
@@ -731,28 +725,31 @@ fn generate_elf_from_parts(
     section_data.push(Vec::new());
     is_nobits.push(false);
 
-    let mut bounds: Vec<(u32, u32)> = Vec::new();
     let mut index_by_section_name: std::collections::HashMap<&str, u16> =
         std::collections::HashMap::new();
-    for (i, (name, bare_name, flags, addr, data)) in parts.iter().enumerate() {
-        let name_offset = shstrtab.add(name);
-        let nobits = *name == ".bss";
+    for (i, part) in parts.iter().enumerate() {
+        let name_offset = shstrtab.add(&part.name);
+        let nobits = part.nobits;
+        let size = part.size.max(part.data.len() as u32);
         section_headers.push(Elf32SectionHeader {
             name_offset,
             sh_type: if nobits { SHT_NOBITS } else { SHT_PROGBITS },
-            flags: *flags,
-            addr: *addr,
+            flags: part.flags,
+            addr: part.addr,
             offset: 0, // patched below
-            size: data.len() as u32,
+            size,
             link: 0,
             info: 0,
             align: 2,
             entsize: 0,
         });
-        section_data.push(if nobits { Vec::new() } else { data.clone() });
+        let mut data = part.data.clone();
+        if !nobits {
+            data.resize(size as usize, 0);
+        }
+        section_data.push(data);
         is_nobits.push(nobits);
-        bounds.push((*addr, addr + data.len() as u32));
-        index_by_section_name.insert(bare_name.as_str(), (i + 1) as u16); // +1: SHT_NULL is index 0
+        index_by_section_name.insert(part.section.as_str(), (i + 1) as u16); // +1: SHT_NULL is index 0
     }
 
     // Symbol table: one null entry, then one entry per defined symbol.
@@ -770,14 +767,18 @@ fn generate_elf_from_parts(
 
     for (name, entry) in defined_symbols {
         let name_offset = strtab.add(name);
-        let shndx = entry
+        // A label counts from the start of its section, as in every
+        // relocatable file; a constant belongs to none.
+        let (shndx, value) = entry
             .section
             .as_deref()
             .and_then(|s| index_by_section_name.get(s).copied())
-            .or_else(|| section_index_for_value(&bounds, entry.value))
-            .unwrap_or(SHN_ABS);
+            .map_or((SHN_ABS, entry.value), |index| {
+                let start = parts[usize::from(index) - 1].addr;
+                (index, entry.value.wrapping_sub(start))
+            });
         symtab_bytes.extend_from_slice(&name_offset.to_be_bytes());
-        symtab_bytes.extend_from_slice(&entry.value.to_be_bytes());
+        symtab_bytes.extend_from_slice(&value.to_be_bytes());
         symtab_bytes.extend_from_slice(&0u32.to_be_bytes()); // st_size
         symtab_bytes.push(STB_GLOBAL | STT_NOTYPE);
         symtab_bytes.push(0);
