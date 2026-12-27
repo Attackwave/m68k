@@ -1709,6 +1709,16 @@ fn parse_expr_mul(
     Ok(left)
 }
 
+/// One's complement in 32 bits: `~$C0007FFF` is $3FFF8000. Inverting all 64
+/// bits would leave a number no longword holds. A value with bit 31 clear
+/// stays negative, so that `~5` fits a byte or word as well.
+fn complement(value: i64) -> i64 {
+    match u32::try_from(value) {
+        Ok(v) => i64::from(!(v as i32)),
+        Err(_) => !value,
+    }
+}
+
 fn parse_expr_unary(
     tokens: &[ExprToken],
     pos: &mut usize,
@@ -1725,7 +1735,7 @@ fn parse_expr_unary(
                 "~" | "!" => {
                     *pos += 1;
                     let val = parse_expr_unary(tokens, pos, symbols)?;
-                    return Ok(!val);
+                    return Ok(complement(val));
                 }
                 _ => {}
             }

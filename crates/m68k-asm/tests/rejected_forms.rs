@@ -227,3 +227,25 @@ fn register_aliases_yield_to_symbols() {
         [0x4E71, 0x7605, 0x7205]
     );
 }
+
+#[test]
+fn complements_are_32_bits_wide() {
+    for (line, words) in [
+        ("and.l #~$C0007FFF,d0", vec![0xC0BC, 0x3FFF, 0x8000]),
+        ("andi.l #~$C0007FFF,d0", vec![0x0280, 0x3FFF, 0x8000]),
+        ("move.l #!$80000000,d0", vec![0x203C, 0x7FFF, 0xFFFF]),
+        ("dc.l ~$C0007FFF", vec![0x3FFF, 0x8000]),
+        ("dc.l ~($C0000000|$7FFF)", vec![0x3FFF, 0x8000]),
+        ("dc.l ~~$C0007FFF", vec![0xC000, 0x7FFF]),
+        ("dc.l ~0,~$7FFFFFFF", vec![0xFFFF, 0xFFFF, 0x8000, 0x0000]),
+        ("moveq #~$FFFFFFFE,d0", vec![0x7001]),
+        ("and.w #~5,d0", vec![0xC07C, 0xFFFA]),
+        ("and.b #~5,d0", vec![0xC03C, 0x00FA]),
+    ] {
+        assert_eq!(assemble("68000", line).as_ref(), Ok(&words), "{line}");
+    }
+    // The complement is that of a longword, so these do not fit.
+    for line in ["and.w #~$8000,d0", "dc.b ~$80", "dc.l ~$100000000"] {
+        assert!(assemble("68000", line).is_err(), "{line}");
+    }
+}
