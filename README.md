@@ -382,7 +382,8 @@ in `"aMS"` sections (1-, 2- or 4-byte characters) are stored once. The layout, t
 `fjXX` likewise to `fbcc.l`) and every encoding, including the 68020 full-format indices and the FPU
 (68881/68882 code from `-m68020` or `-m68000 -m68881`, the 68040's `fsxxx`/`fdxxx` forms from
 `-m68040` on, floating-point constants as bit patterns), match GNU as
-with `ld`; `tests/gas/` holds the
+with `ld`; only the order of `.comm` blocks within the BSS is this
+assembler's own, that of their first appearance. `tests/gas/` holds the
 comparison scripts. The link defines `__image_end`, `__bss_start` (the
 same address) and `__bss_end`, and `__init_array_start`/`_end` and
 `__fini_array_start`/`_end` around the arrays (start-up code calls the
@@ -445,15 +446,16 @@ directory is used with `-I` as before.
 
 | Directive | Description |
 |---|---|
-| `org <addr>` | Set origin address |
-| `equ <expr>` | Define constant |
+| `org <addr>` | Set origin address. In the relocatable formats (`hunk-exe`, `prg`) it draws a warning: addresses after it are not relocated |
+| `equ <expr>` | Define constant. A negative value keeps its sign (`n equ -4`, `n/2` is -2) |
 | `dc.b/w/l` | Define byte/word/long data. A value must fit its size (signed or unsigned). In `dc.b` a quoted literal is a byte string (`'it''s'` embeds a quote); in `dc.w`/`dc.l` it is a character constant (`'ab'` = `$6162`). Word and long data at an odd address draws a warning. |
 | `dc.s/d/x` | Define single/double/extended float |
 | `dc.p` | Define packed decimal (raw hex) |
 | `ds.b/w/l` | Define storage space |
+| `dcb.b/w/l <count>,<value>` | Repeat a value, which must fit its size. `dc`, `ds`, `dcb` and `rs` without a size mean `.w` |
 | `even` | Align to word boundary |
-| `align <n>` | Align to n-byte boundary |
-| `include "file"` | Include external source file |
+| `align <n>` | Align to a multiple of 2^n bytes (`align 2`: 4 bytes) |
+| `include "file"` | Include external source file, once per assembly; one in an `if` branch not taken does not count |
 | `incbin "file"` | Include binary file |
 | `macro` / `endm` | Define macros with arguments |
 | `noreturn sym[,sym...]` | Declare routines that never return (stack analysis) |
@@ -461,6 +463,29 @@ directory is used with `-I` as before.
 | `rept <count>` / `endm` | Repeat block |
 | `section <name>` | Define named sections |
 | `wordsum` | Emit a longword that receives the checksum of the whole output file (see below) |
+
+#### Conditionals, macros and labels
+
+A macro, constant or `include` in an `if` branch that is not taken has no
+effect, and a macro redefined later counts from that line on. Macros are
+expanded before addresses are known: defining one differently, or leaving one
+with `mexit`, under a condition that needs an address is an error, and so is
+`end`. `ifd` and `defined()` ask what the source above the line defines. An
+`include` in a macro reads its file again on every call, unless an `include`
+elsewhere has read it before.
+
+Constants are 32 bits wide and keep their sign: a running hash wraps around,
+and `n equ -4` gives `n/2` the value -2. An immediate may be written as a
+32-bit pattern, so `move.w #$fffffffe,d0` is `move.w #-2,d0`. `printt` and
+`printv` write to standard error.
+
+A label on the line of an instruction has the instruction's address, also
+where a pad byte is inserted before it. A label alone on its line keeps an odd
+address and draws a warning.
+
+A label without a colon belongs in column 1. An indented word is taken as a
+label only before a directive with an operand (`  size equ 4`); `  call end` is
+a macro call.
 
 #### File checksum (`WORDSUM`)
 

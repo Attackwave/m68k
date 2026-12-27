@@ -1793,6 +1793,12 @@ fn parse_operands(
             let suffix = if size_bit == 1 { ".l" } else { "" };
             let mnemonic = format!("fb{}{suffix}", fpu_cc_name(cc)?);
             let ext_pc = stream.current_pc();
+            // FNOP is the branch that is never taken, to the next word.
+            let rest = &stream.data[stream.offset..];
+            if op == 0xF280 && rest.starts_with(&[0, 0]) {
+                stream.read_word()?;
+                return Ok(("fnop".into(), operands, target_addr));
+            }
             let target = if size_bit == 1 {
                 let d32 = stream.read_long()? as i32;
                 (ext_pc as i32).wrapping_add(d32) as u32
@@ -1907,7 +1913,12 @@ fn decode_68851_ea(
     decode_ea(
         mode,
         reg,
-        if quad { "l" } else { size },
+        // From An a byte register is loaded through a word access.
+        match size {
+            "q" => "l",
+            "b" if mode == 1 => "w",
+            _ => size,
+        },
         stream,
         inst_pc,
         cpu,
@@ -2961,9 +2972,9 @@ mod tests {
 
     #[test]
     fn test_decode_fnop() {
-        // Reference encoding: fnop -> f2800000 (encoded as fbf with zero displacement)
+        // Reference encoding: fnop -> f2800000 (fbf to the next word)
         let inst = decode_one(&[0xF2, 0x80, 0x00, 0x00], "68040");
-        assert_eq!(inst.mnemonic, "fbf");
+        assert_eq!(inst.mnemonic, "fnop");
     }
 
     #[test]

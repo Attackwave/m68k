@@ -16,14 +16,16 @@ use std::path::PathBuf;
 use m68k_core::cpu_gate::MinCpu;
 use m68k_core::errors::{AsmError, Diagnostic, ErrorCollector};
 use m68k_core::operands::{MemoryIndirectOperand, Operand};
-use m68k_core::tokens::{is_local_label, macro_argument, split_line, split_line_positional};
+use m68k_core::tokens::{
+    is_coprocessor_mnemonic, is_local_label, is_mnemonic, split_line, split_line_positional,
+};
 
 use crate::directives::{
-    SectionManager, handle_align_pass1, handle_align_pass2, handle_equ, handle_even_pass1,
-    handle_even_pass2, handle_incbin_pass1, handle_incbin_pass2, handle_section, handle_set,
-    parse_dc_string, resolve_include_path_in, strip_quotes,
+    SectionManager, asks_defined, handle_align_pass1, handle_align_pass2, handle_equ,
+    handle_even_pass1, handle_even_pass2, handle_incbin_pass1, handle_incbin_pass2, handle_section,
+    handle_set, parse_dc_string, resolve_include_path_in, strip_quotes,
 };
-use crate::encoder::encode_instruction;
+use crate::encoder::{encode_instruction, sign_extended};
 
 // ---------------------------------------------------------------------------
 // Symbol table
@@ -34,6 +36,11 @@ use crate::encoder::encode_instruction;
 pub struct MacroDefinition {
     pub name: String,
     pub params: Vec<String>,
+    /// Directory of the file the macro was written in, where an `INCLUDE`
+    /// in its body looks first.
+    pub(crate) directory: PathBuf,
+    /// Where each body line was written, as (file, line) numbers.
+    pub(crate) written: Vec<(usize, usize)>,
     pub body: Vec<String>,
 }
 
@@ -42,6 +49,9 @@ pub struct MacroDefinition {
 pub struct SymbolEntry {
     pub name: String,
     pub value: u32,
+    /// The value before it was cut to 32 bits, so that a negative constant
+    /// keeps its sign in an expression.
+    pub exact: i64,
     pub defined: bool,
     pub line_no: Option<usize>,
     /// Name of the section this symbol was defined in (e.g. "text",
@@ -58,6 +68,7 @@ impl SymbolEntry {
         Self {
             name,
             value,
+            exact: value.into(),
             defined,
             line_no,
             section: None,
@@ -91,6 +102,8 @@ pub struct SymbolTable {
     /// mode. Lives here because the operand parser — a free function
     /// reached from ~27 call sites — already receives the symbol table.
     optimize_absolute: bool,
+    /// The loader chooses the addresses: labels stay 32 bits wide.
+    relocatable: bool,
     /// First displacement the operand parser could not evaluate. The
     /// parser answers 0 so pass 1 can size forward references; pass 2
     /// takes this to report text that is not an expression at all.
@@ -126,6 +139,20 @@ impl SymbolTable {
     /// Whether absolute-address shortening is enabled.
     pub fn optimize_absolute(&self) -> bool {
         self.optimize_absolute
+    }
+
+    /// Whether the address `text`, which is `value`, may be written in its
+    /// short form.
+    fn may_shorten(&self, text: &str, value: i64) -> bool {
+        let is_label = |word: &str| {
+            self.get(word).is_some_and(|e| e.section.is_some()) || word.starts_with('*')
+        };
+        self.optimize_absolute
+            && fits_absolute_short(value)
+            && !(self.relocatable
+                && text
+                    .split(|c: char| !(c.is_alphanumeric() || "_.$@*".contains(c)))
+                    .any(is_label))
     }
 
     /// Map a name as written in source to its stored name, qualifying
@@ -190,8 +217,17 @@ impl SymbolTable {
     /// Look up a symbol. Returns `Err` if undefined. Resolves local
     /// labels against the current scope, like [`Self::get`].
     pub fn resolve(&self, name: &str) -> Result<u32, AsmError> {
+        self.resolve_entry(name).map(|entry| entry.value)
+    }
+
+    /// Like [`Self::resolve`], with the sign of a negative constant.
+    pub(crate) fn resolve_exact(&self, name: &str) -> Result<i64, AsmError> {
+        self.resolve_entry(name).map(|entry| entry.exact)
+    }
+
+    fn resolve_entry(&self, name: &str) -> Result<&SymbolEntry, AsmError> {
         match self.get(name) {
-            Some(entry) if entry.defined => Ok(entry.value),
+            Some(entry) if entry.defined => Ok(entry),
             Some(entry) => Err(AsmError::with_line(
                 format!("undefined symbol: {}", name),
                 entry.line_no.unwrap_or(0),
@@ -208,6 +244,11 @@ impl SymbolTable {
             .or_else(|| self.symbols.get(name))
     }
 
+    /// The entry stored under exactly this name.
+    fn get_exactly(&self, name: &str) -> Option<&SymbolEntry> {
+        self.symbols.get(name)
+    }
+
     /// Check if a symbol exists (defined or not).
     pub fn contains(&self, name: &str) -> bool {
         self.symbols.contains_key(&self.resolve_name(name)) || self.symbols.contains_key(name)
@@ -219,7 +260,6 @@ impl SymbolTable {
         self.symbols.remove(name);
     }
 
-    /// Force-set a symbol value (allows redefinition, used by SET directive).
     /// Record that `name` is a SET symbol.
     pub(crate) fn mark_set(&mut self, name: &str) {
         self.set_names.insert(name.to_string());
@@ -230,6 +270,20 @@ impl SymbolTable {
         self.set_names.contains(name)
     }
 
+    /// Set a constant, defined already or not.
+    pub(crate) fn set_constant(&mut self, name: &str, value: i64, line_no: Option<usize>) {
+        // Symbols are 32 bits wide: a running hash or checksum wraps.
+        let value = if (-(1i64 << 31)..1i64 << 32).contains(&value) {
+            value
+        } else {
+            i64::from(value as u32)
+        };
+        let mut entry = SymbolEntry::new(name.to_string(), value as u32, true, line_no);
+        entry.exact = value;
+        self.symbols.insert(name.to_string(), entry);
+    }
+
+    /// Force-set a symbol value (allows redefinition).
     pub fn force_set(&mut self, name: &str, value: u32, line_no: Option<usize>) {
         self.symbols.insert(
             name.to_string(),
@@ -353,16 +407,6 @@ pub struct SourceOrigin {
     pub macro_name: Option<String>,
 }
 
-impl SourceOrigin {
-    fn top_level(line: usize) -> Self {
-        Self {
-            file: None,
-            line,
-            macro_name: None,
-        }
-    }
-}
-
 /// Information about a branch that may need relaxation.
 #[derive(Debug, Clone)]
 pub struct BranchInfo {
@@ -375,6 +419,8 @@ pub struct BranchInfo {
     pub target_text: Option<String>,
     /// Current size hint.
     pub size_hint: BranchSize,
+    /// Whether the source fixes the size with a suffix.
+    pub explicit: bool,
     /// Source line number.
     pub line_no: Option<usize>,
     /// Global label in scope at this branch, so a local target (`.exit`)
@@ -409,7 +455,11 @@ fn has_kfactor_suffix(text: &str) -> bool {
 
 /// Split `text` (already confirmed via [`has_kfactor_suffix`]) into the
 /// EA portion and the parsed [`crate::enc_fpu::KFactor`].
-fn split_kfactor_suffix(text: &str) -> Result<(&str, crate::enc_fpu::KFactor), String> {
+fn split_kfactor_suffix<'a>(
+    text: &'a str,
+    symbols: &SymbolTable,
+    pc: u32,
+) -> Result<(&'a str, crate::enc_fpu::KFactor), String> {
     use crate::enc_fpu::KFactor;
     let text = text.trim();
     let open = text.rfind('{').ok_or("missing '{' in k-factor operand")?;
@@ -417,10 +467,8 @@ fn split_kfactor_suffix(text: &str) -> Result<(&str, crate::enc_fpu::KFactor), S
     let inner = text[open + 1..text.len() - 1].trim();
 
     if let Some(imm) = inner.strip_prefix('#') {
-        let k: i32 = imm
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid k-factor: {}", inner))?;
+        let k = evaluate_expr_str(imm.trim(), symbols, pc)
+            .map_err(|e| format!("invalid k-factor {inner}: {}", e.message))?;
         if !(-64..=63).contains(&k) {
             return Err(format!(
                 "k-factor {} out of range (-64..=63, 7-bit two's complement)",
@@ -449,6 +497,8 @@ fn parse_operand_text(
     current_pc: u32,
 ) -> Result<Operand, AsmError> {
     let text = text.trim();
+
+    check_index_shape(text, symbols)?;
 
     // Bitfield: ea{offset:width}
     if let Some(bitfield) = parse_bitfield(text, symbols, current_pc)? {
@@ -673,13 +723,11 @@ fn parse_operand_text(
         && parse_register(inner.trim()).is_none()
         && let Ok(value) = evaluate_expr_str(inner, symbols, current_pc)
     {
-        return Ok(
-            if symbols.optimize_absolute() && fits_absolute_short(value) {
-                Operand::AbsoluteShort(absolute_short_value(value))
-            } else {
-                Operand::AbsoluteLong(to_32bit(value)?)
-            },
-        );
+        return Ok(if symbols.may_shorten(inner, value) {
+            Operand::AbsoluteShort(absolute_short_value(value))
+        } else {
+            Operand::AbsoluteLong(to_32bit(value)?)
+        });
     }
 
     // Absolute address: $xxxx or a number/label without a register.
@@ -694,7 +742,7 @@ fn parse_operand_text(
     if let Ok(value) = evaluate_expr_str(text, symbols, current_pc) {
         // Check if it looks like an absolute address (no register, no #)
         if !text.contains('(') && !text.contains(')') {
-            if symbols.optimize_absolute() && fits_absolute_short(value) {
+            if symbols.may_shorten(text, value) {
                 return Ok(Operand::AbsoluteShort(absolute_short_value(value)));
             } else {
                 return Ok(Operand::AbsoluteLong(to_32bit(value)?));
@@ -888,6 +936,9 @@ fn parse_fp_reg_list(text: &str) -> Option<u8> {
         } else if let Some((a, b)) = part.split_once('-') {
             let lo = parse_fp_reg(a.trim())?;
             let hi = parse_fp_reg(b.trim())?;
+            if lo > hi {
+                return None;
+            }
             for n in lo..=hi {
                 mask |= 1 << n;
             }
@@ -1204,6 +1255,7 @@ fn parse_parens_disp_index_no_base(
     };
 
     let (disp_str, zpc, xn) = match parts.as_slice() {
+        [z] if is_zpc(z) => (None, true, None),
         // (Xn.size*scale). An address register needs the size or scale:
         // plain `(An)` is register indirect.
         [xn] => match parse_register(&parse_index_reg_and_scale(xn).0)? {
@@ -1212,6 +1264,8 @@ fn parse_parens_disp_index_no_base(
         },
         [z, xn] if is_zpc(z) => (None, true, Some(index(xn)?)),
         [bd, z] if is_zpc(z) => (Some(*bd), true, None),
+        [z, xn] if is_suppressed_areg(z) => (None, false, Some(index(xn)?)),
+        [bd, z] if is_suppressed_areg(z) => (Some(*bd), false, None),
         // (bd,Xn): the first field must not be a register, or this is
         // `(An,Xn)`, handled by the caller before.
         [bd, xn] => {
@@ -1246,6 +1300,52 @@ fn parse_parens_disp_index_no_base(
         index_long,
         ..Default::default()
     })
+}
+
+/// Reject an index list the parsers below would read only in part: a
+/// register size other than `.W`/`.L`, or more than three fields.
+fn check_index_shape(text: &str, symbols: &SymbolTable) -> Result<(), AsmError> {
+    let Some(open) = text.find('(').filter(|_| !text.starts_with('#')) else {
+        return Ok(());
+    };
+    for word in text[open..].split(['(', ')', '[', ']', ',', ' ']) {
+        let word = word.split('*').next().unwrap_or(word);
+        if let Some((name, size)) = word.split_once('.')
+            && matches!(
+                parse_register(name),
+                Some(Operand::DataReg(_) | Operand::AddrReg(_))
+            )
+            && !matches!(size, "w" | "W" | "l" | "L")
+            && symbols.get(word).is_none()
+        {
+            return Err(AsmError::new(format!(
+                "index register {word}: the size must be .W or .L"
+            )));
+        }
+    }
+    let is_register = |part: &&&str| {
+        let name = parse_index_reg_and_scale(part).0;
+        name.eq_ignore_ascii_case("pc") || index_reg(&name).is_some()
+    };
+    if let Some(inner) = split_disp_before_paren(text)
+        .as_deref()
+        .unwrap_or(text)
+        .strip_prefix('(')
+        .and_then(|t| t.strip_suffix(')'))
+        && !inner.contains(['[', '('])
+    {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        let registers = parts.iter().filter(is_register).count();
+        if registers > 2 || (registers > 0 && parts.len() > 3) {
+            return Err(AsmError::new(format!("too many fields in '{text}'")));
+        }
+    }
+    Ok(())
+}
+
+/// The index register `name` as the extension word numbers it.
+fn index_reg(name: &str) -> Option<u8> {
+    index_reg_num(&parse_register(name)?)
 }
 
 /// `ZA0`..`ZA7`: an address register named as base but suppressed.
@@ -1389,7 +1489,12 @@ fn parse_memory_indirect(
 
     let bracket_inner = &outer_inner[1..bracket_end];
     let after_bracket = outer_inner[bracket_end + 1..].trim();
-    let after_bracket = after_bracket.strip_prefix(',').unwrap_or(after_bracket);
+    let after_bracket = match after_bracket.strip_prefix(',') {
+        Some(rest) => rest,
+        None if after_bracket.is_empty() => after_bracket,
+        None => return Err(AsmError::new("expected ',' after ']'")),
+    };
+    let twice = |what: &str| AsmError::new(format!("{what} given twice in '{trimmed}'"));
 
     let bracket_parts: Vec<&str> = split_top_level_commas(bracket_inner);
 
@@ -1401,25 +1506,28 @@ fn parse_memory_indirect(
     let mut index_reg: Option<u8> = None;
     let mut index_long = false;
     let mut index_scale: u8 = 1;
+    let mut has_base = false;
 
     for part in &bracket_parts {
         let part = part.trim();
         if part.is_empty() {
             continue;
         }
-        if part.eq_ignore_ascii_case("pc") {
-            base_is_pc = true;
+        let is_pc = part.eq_ignore_ascii_case("pc");
+        let is_zpc = part.eq_ignore_ascii_case("zpc");
+        if is_pc || is_zpc || is_suppressed_areg(part) {
+            if has_base {
+                return Err(twice("base register"));
+            }
+            has_base = true;
+            base_is_pc = is_pc || is_zpc;
+            zpc = is_zpc;
             continue;
         }
-        if part.eq_ignore_ascii_case("zpc") {
-            base_is_pc = true;
-            zpc = true;
-            continue;
-        }
-        if is_suppressed_areg(part) {
-            continue;
-        }
-        if let Some(Operand::AddrReg(n)) = parse_register(part) {
+        // Only the first address register is the base; one after it is the
+        // index, without a size like any other.
+        if !has_base && let Some(Operand::AddrReg(n)) = parse_register(part) {
+            has_base = true;
             base_reg = Some(n);
             continue;
         }
@@ -1427,6 +1535,9 @@ fn parse_memory_indirect(
             && let Some(reg) = parse_register(&reg_name)
             && let Some(n) = reg.reg_num()
         {
+            if index_reg.is_some() {
+                return Err(twice("index register"));
+            }
             index_reg = Some(if matches!(reg, Operand::AddrReg(_)) {
                 n + 8
             } else {
@@ -1439,7 +1550,9 @@ fn parse_memory_indirect(
         // Anything else is the base displacement expression.
         let (part, forced) = split_displacement_size(part);
         let value = evaluate_expr_str(part, symbols, current_pc)?;
-        base_disp = Some(to_32bit(value)?);
+        if base_disp.replace(to_32bit(value)?).is_some() {
+            return Err(twice("base displacement"));
+        }
         bd_forced = forced;
     }
 
@@ -1460,6 +1573,9 @@ fn parse_memory_indirect(
                 && let Some(reg) = parse_register(&reg_name)
                 && let Some(n) = reg.reg_num()
             {
+                if index_reg.is_some() {
+                    return Err(twice("index register"));
+                }
                 index_reg = Some(if matches!(reg, Operand::AddrReg(_)) {
                     n + 8
                 } else {
@@ -1471,7 +1587,9 @@ fn parse_memory_indirect(
             }
             let (part, forced) = split_displacement_size(part);
             let value = evaluate_expr_str(part, symbols, current_pc)?;
-            outer_disp = Some(to_32bit(value)?);
+            if outer_disp.replace(to_32bit(value)?).is_some() {
+                return Err(twice("outer displacement"));
+            }
             od_forced = forced;
         }
     }
@@ -1721,7 +1839,11 @@ fn undefined_symbol_in_operand(text: &str, symbols: &SymbolTable, pc: u32) -> Op
         let run_end = |from: usize| {
             from + bytes[from..]
                 .iter()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'@'))
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric()
+                        || !b.is_ascii()
+                        || matches!(b, b'_' | b'.' | b'$' | b'@')
+                })
                 .count()
         };
         match c {
@@ -1731,7 +1853,7 @@ fn undefined_symbol_in_operand(text: &str, symbols: &SymbolTable, pc: u32) -> Op
             }
             // Numbers: $hex, %bin, @oct and decimal.
             b'$' | b'%' | b'@' | b'0'..=b'9' => i = run_end(i + 1),
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'.' => {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'.' | 0x80.. => {
                 let end = run_end(i + 1);
                 let token = &text[i..end];
                 i = end;
@@ -1782,7 +1904,7 @@ fn undefined_symbol_in_operand(text: &str, symbols: &SymbolTable, pc: u32) -> Op
 ///
 /// `file` is `None` for the top-level source, whose line numbers the
 /// caller resolves against the input name it already has.
-fn here(message: impl Into<String>, file: &Option<String>, line_no: usize) -> AsmError {
+pub(crate) fn here(message: impl Into<String>, file: &Option<String>, line_no: usize) -> AsmError {
     match file {
         Some(f) => AsmError::at(message, f.clone(), line_no),
         None => AsmError::with_line(message, line_no),
@@ -1868,29 +1990,61 @@ const MAX_EXPANDED_LINES: usize = 128 * 1024;
 const MAX_EXPANDED_BYTES: usize = 8 * 1024 * 1024;
 
 /// Charge an expansion of `lines` lines and `bytes` bytes against the
-/// budget in `used`; false (with an error recorded) when it would exceed it.
-fn spend_expansion(
+/// budget in `used`; an error when it would exceed it.
+pub(crate) fn spend_expansion(
     used: &mut (usize, usize),
-    errors: &mut ErrorCollector,
     lines: usize,
     bytes: usize,
-    line_no: usize,
-) -> bool {
+) -> Result<(), String> {
     let total = (used.0.saturating_add(lines), used.1.saturating_add(bytes));
     if total.0 > MAX_EXPANDED_LINES || total.1 > MAX_EXPANDED_BYTES {
-        errors.error(
-            format!(
-                "macro/REPT expansion exceeds {MAX_EXPANDED_LINES} lines or \
-                 {MAX_EXPANDED_BYTES} bytes (runaway recursion or repeat count)"
-            ),
-            Some(line_no),
-        );
-        // Exhausted: every later expansion stops at once.
-        *used = (usize::MAX, usize::MAX);
-        return false;
+        return Err(format!(
+            "macro/REPT expansion exceeds {MAX_EXPANDED_LINES} lines or \
+             {MAX_EXPANDED_BYTES} bytes (runaway recursion or repeat count)"
+        ));
     }
     *used = total;
-    true
+    Ok(())
+}
+
+/// Whether a conditional directive's branch is taken.
+pub(crate) fn conditional_holds(
+    name: &str,
+    args: &[String],
+    symbols: &SymbolTable,
+    pc: u32,
+) -> Result<bool, AsmError> {
+    let arg = args.first().map_or("", |a| a.trim());
+    match name {
+        "ifdef" | "ifd" => return Ok(symbols.contains(arg)),
+        "ifndef" | "ifnd" => return Ok(!symbols.contains(arg)),
+        "ifc" | "ifnc" => {
+            let Some((first, rest)) = args.split_first().filter(|(_, rest)| !rest.is_empty())
+            else {
+                return Err(AsmError::new(format!(
+                    "{name} requires two comma-separated strings"
+                )));
+            };
+            let second = rest.join(",");
+            let equal = strip_quotes(first.trim()) == strip_quotes(second.trim());
+            return Ok(equal == (name == "ifc"));
+        }
+        _ => {}
+    }
+    numeric_condition(name, evaluate_expr_str(arg, symbols, pc)?)
+}
+
+/// Whether `value` meets the condition of `IF`, `IFEQ`, `IFGT`, ...
+pub(crate) fn numeric_condition(name: &str, value: i64) -> Result<bool, AsmError> {
+    Ok(match name {
+        "if" | "ifne" => value != 0,
+        "ifeq" => value == 0,
+        "ifgt" => value > 0,
+        "iflt" => value < 0,
+        "ifge" => value >= 0,
+        "ifle" => value <= 0,
+        _ => return Err(AsmError::new(format!("unknown conditional: {name}"))),
+    })
 }
 
 /// Largest block `DCB` fills: the whole 24-bit address space. The bytes
@@ -1914,7 +2068,11 @@ fn reservation_count(
 }
 
 /// Evaluate an expression string using the symbol table.
-fn evaluate_expr_str(text: &str, symbols: &SymbolTable, pc: u32) -> Result<i64, AsmError> {
+pub(crate) fn evaluate_expr_str(
+    text: &str,
+    symbols: &SymbolTable,
+    pc: u32,
+) -> Result<i64, AsmError> {
     let text = text.trim();
     if text.is_empty() {
         return Err(AsmError::new("empty expression"));
@@ -1944,8 +2102,8 @@ pub fn parse_source(source: &str) -> Vec<ParsedLine> {
             }
         } else if is_directive_name(&mnemonic) {
             LineType::Directive {
+                args: build_directive_args(&mnemonic, &size, &operand_texts),
                 name: mnemonic,
-                args: build_directive_args(&label, &size, &operand_texts),
             }
         } else {
             LineType::Instruction {
@@ -1967,7 +2125,7 @@ pub fn parse_source(source: &str) -> Vec<ParsedLine> {
 }
 
 /// Check if a mnemonic name is a directive.
-fn is_directive_name(name: &str) -> bool {
+pub fn is_directive_name(name: &str) -> bool {
     matches!(
         name,
         "org"
@@ -2050,6 +2208,34 @@ fn is_directive_name(name: &str) -> bool {
     )
 }
 
+/// Whether a directive belongs to conditional assembly.
+fn is_conditional(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "ifeq"
+            | "ifne"
+            | "ifgt"
+            | "iflt"
+            | "ifge"
+            | "ifle"
+            | "ifdef"
+            | "ifndef"
+            | "ifd"
+            | "ifnd"
+            | "ifc"
+            | "ifnc"
+            | "else"
+            | "endif"
+            | "endc"
+    )
+}
+
+/// Whether the label on a line names a value or a register, not an address.
+fn names_a_value(line: &ParsedLine) -> bool {
+    matches!(&line.line_type, LineType::Directive { name, .. }
+        if matches!(name.as_str(), "equ" | "set" | "equr" | "reg" | "rs"))
+}
+
 /// An error if an operand follows an empty one (`DC.W 1,,2`): the parsed
 /// operands no longer show the gap, and the later ones would silently move
 /// up. Empty operands at the end move nothing; the result tells whether
@@ -2070,16 +2256,14 @@ fn reject_empty_operand(line: &ParsedLine) -> Result<bool, AsmError> {
 }
 
 /// Build directive arguments from parsed components.
-fn build_directive_args(
-    _label: &Option<String>,
-    _size: &str,
-    operand_texts: &[String],
-) -> Vec<String> {
+fn build_directive_args(name: &str, size: &str, operand_texts: &[String]) -> Vec<String> {
     // For directives, the "size" often carries meaning (DC.B, DS.W, etc.)
     // and operands carry the values
     let mut args = Vec::new();
-    if !_size.is_empty() {
-        args.push(_size.to_string());
+    if !size.is_empty() {
+        args.push(size.to_string());
+    } else if matches!(name, "dc" | "ds" | "dcb" | "rs") {
+        args.push("w".to_string());
     }
     args.extend(operand_texts.iter().cloned());
     args
@@ -2108,8 +2292,8 @@ fn build_directive_args(
 /// let bytes = result.unwrap();
 /// ```
 /// Replace every occurrence of the identifier `word` (any case) in `line`
-/// with `with`; occurrences inside a longer identifier stay.
-fn replace_word(line: &str, word: &str, with: &str) -> String {
+/// with `with`; occurrences inside a longer identifier or in quotes stay.
+pub(crate) fn replace_word(line: &str, word: &str, with: &str) -> String {
     let is_ident = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '\\');
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
@@ -2128,37 +2312,15 @@ fn replace_word(line: &str, word: &str, with: &str) -> String {
             continue;
         }
         let c = rest.chars().next().unwrap();
-        out.push(c);
+        let end = match c {
+            '\'' | '"' => rest[1..].find(c).map_or(1, |close| close + 2),
+            _ => c.len_utf8(),
+        };
+        out.push_str(&rest[..end]);
         prev = Some(c);
-        rest = &rest[c.len_utf8()..];
+        rest = &rest[end..];
     }
     out
-}
-
-/// Collect the body of a REPT/IRP/IRPC block starting at `lines[*i]`, the
-/// line after the opening directive, up to its ENDR (or ENDM, which
-/// Devpac-style sources close a REPT with as well). A nested REPT, IRP,
-/// IRPC or MACRO nests, since its own terminator must not end the block.
-/// Leaves `*i` after the terminator; `None` when the source never closes
-/// the block.
-fn collect_block(lines: &[&str], i: &mut usize) -> Option<Vec<(String, usize)>> {
-    let mut body = Vec::new();
-    let mut depth = 1;
-    while *i < lines.len() {
-        let (_, mne, _, _) = split_line(lines[*i]);
-        if mne == "endr" || mne == "endm" {
-            depth -= 1;
-            if depth == 0 {
-                *i += 1;
-                return Some(body);
-            }
-        } else if matches!(mne.as_str(), "rept" | "irp" | "irpc" | "macro") {
-            depth += 1;
-        }
-        body.push((lines[*i].to_string(), *i));
-        *i += 1;
-    }
-    None
 }
 
 /// IF/ELSE/ENDC nesting. Each frame remembers whether the block around
@@ -2242,17 +2404,25 @@ pub struct Assembler {
     any_cpu: bool,
     /// Conditional assembly nesting.
     conditional_stack: CondStack,
-    /// Errors found while expanding macros, each with the 0-based line of
-    /// the text the current expansion round produces.
-    expansion_errors: Vec<(String, usize)>,
     /// Macro definitions collected during pre-processing.
     pub macro_definitions: HashMap<String, MacroDefinition>,
+    quiet: bool,
+    /// Labels and constants the last relaxation round defined.
+    live_symbols: std::collections::HashSet<String>,
+    /// What the source expansion decided for the conditionals it could, by
+    /// expanded line.
+    pub(crate) expanded_conditionals: HashMap<usize, bool>,
+    /// Line of the first `ORG`, which fixes addresses a relocatable format
+    /// leaves to the loader.
+    pub org_line: Option<usize>,
+    /// Line of a label at an odd address with nothing after it so far.
+    odd_label: Option<usize>,
     /// Unique counter for \@ local label generation.
-    macro_unique_counter: u32,
+    pub(crate) macro_unique_counter: u32,
     /// Section manager for named sections.
     pub sections: SectionManager,
     /// RS (structure offset) counter for struct layout.
-    pub rs_counter: u32,
+    pub rs_counter: i64,
     /// `OPT` directive flag state, updated as `OPT` lines are processed.
     pub opt: OptState,
     /// Extra directories searched for `INCLUDE` files (the `-I` paths),
@@ -2267,7 +2437,7 @@ pub struct Assembler {
     /// error after a macro call was off by the body's length — enough to
     /// make a "jump to the error" tool point at the wrong line.
     /// Indexed by expanded line number minus one.
-    source_map: Vec<SourceOrigin>,
+    pub(crate) source_map: Vec<SourceOrigin>,
     /// Results of `IFD`/`IFND` as decided in pass 1, keyed by source line.
     ///
     /// These test whether a symbol is *defined yet*, which is inherently
@@ -2294,13 +2464,11 @@ pub struct Assembler {
     /// does the same for a `MOVEM` list. Verified against the reference:
     /// the aliased and spelled-out forms assemble to identical bytes.
     pub register_aliases: HashMap<String, String>,
-    /// Files already spliced in, and whether only inside a conditional.
-    included_files: std::collections::HashMap<PathBuf, bool>,
+    /// Upper-case names of the aliases, and how each was last defined.
+    alias_spelling: HashMap<String, String>,
     /// Lines and bytes macro and REPT/IRP/IRPC expansion produced so far,
     /// over all passes; see [`spend_expansion`].
-    expansion_used: (usize, usize),
-    /// Conditional blocks open at the current point of INCLUDE expansion.
-    include_conditional_depth: usize,
+    pub(crate) expansion_used: (usize, usize),
     /// Absolute path of every included file, keyed by the name
     /// [`SourceOrigin::file`] carries (the name as written in `INCLUDE`).
     /// Debug info needs a path a debugger can open; diagnostics keep the
@@ -2457,8 +2625,7 @@ impl Assembler {
             source_map: Vec::new(),
             conditional_results: HashMap::new(),
             register_aliases: HashMap::new(),
-            included_files: std::collections::HashMap::new(),
-            include_conditional_depth: 0,
+            alias_spelling: HashMap::new(),
             expansion_used: (0, 0),
             include_paths_resolved: HashMap::new(),
             file_overlays: HashMap::new(),
@@ -2469,9 +2636,13 @@ impl Assembler {
             recursion: std::collections::HashMap::new(),
             jump_table_lines: std::collections::HashSet::new(),
             conditional_stack: CondStack::default(),
-            expansion_errors: Vec::new(),
             macro_definitions: HashMap::new(),
             macro_unique_counter: 0,
+            odd_label: None,
+            org_line: None,
+            live_symbols: Default::default(),
+            quiet: false,
+            expanded_conditionals: HashMap::new(),
             sections: SectionManager::new(origin),
             rs_counter: 0,
             opt: OptState::default(),
@@ -2530,24 +2701,21 @@ impl Assembler {
         self.pc += 1;
     }
 
-    /// Check if the current conditional nesting allows code generation.
-    /// Report an error on line `input` (0-based) of the text a macro
-    /// expansion round reads. Diagnostics number the lines of the fully
-    /// expanded source, which later rounds still change, so the line is
-    /// replaced by a placeholder that carries the error to the end of
-    /// expansion (see [`Self::macro_preprocess`]).
-    fn error_at_input(
-        &mut self,
-        message: String,
-        input: usize,
-        output: &mut Vec<String>,
-        trace: &mut Vec<(usize, Option<String>)>,
-    ) {
-        // A comment, not an empty line: `str::lines` drops an empty last
-        // line, and the error with it.
-        output.push(";".to_string());
-        trace.push((input, None));
-        self.expansion_errors.push((message, output.len() - 1));
+    /// Report what every pass and relaxation round comes across again.
+    fn warn_once(&mut self, message: String, line_no: usize) {
+        let known =
+            |d: &m68k_core::errors::Diagnostic| d.line_no == Some(line_no) && d.message == message;
+        if !self.errors.warnings.iter().any(known) {
+            self.errors.warning(message, Some(line_no));
+        }
+    }
+
+    fn error_once(&mut self, message: String, line_no: usize) {
+        let known =
+            |d: &m68k_core::errors::Diagnostic| d.line_no == Some(line_no) && d.message == message;
+        if !self.errors.errors.iter().any(known) {
+            self.errors.error(message, Some(line_no));
+        }
     }
 
     fn is_conditional_active(&self) -> bool {
@@ -2557,21 +2725,34 @@ impl Assembler {
     /// Evaluate a conditional directive name and its argument.
     /// Whether a conditional's answer depends on how far assembly has got.
     ///
-    /// `IFD`/`IFND` ask whether a symbol is defined *yet*; every other form
-    /// evaluates an expression whose value is the same in both passes.
-    fn conditional_is_position_dependent(name: &str) -> bool {
-        matches!(name, "ifdef" | "ifndef" | "ifd" | "ifnd")
+    /// `IFD`/`IFND` and `DEFINED()` ask whether a symbol is defined *yet*;
+    /// every other form evaluates an expression whose value is the same in
+    /// both passes.
+    fn conditional_is_position_dependent(name: &str, args: &[String]) -> bool {
+        match name {
+            "ifdef" | "ifndef" | "ifd" | "ifnd" => true,
+            "ifc" | "ifnc" => false,
+            _ => args.first().is_some_and(|a| asks_defined(a)),
+        }
     }
 
     /// Evaluate a conditional in pass 1 and remember the answer.
     fn eval_conditional_pass1(
         &mut self,
         name: &str,
-        arg: &str,
+        args: &[String],
         line_no: usize,
     ) -> Result<bool, AsmError> {
-        let result = self.eval_conditional(name, arg, line_no)?;
-        if Self::conditional_is_position_dependent(name) {
+        let result = self.eval_conditional(name, args, line_no)?;
+        // The other branch's macros and includes are not expanded, so a
+        // different answer now would assemble something else in silence.
+        if self.expanded_conditionals.get(&line_no) == Some(&!result) {
+            return Err(AsmError::with_line(
+                "this condition had the other result when macros were expanded",
+                line_no,
+            ));
+        }
+        if Self::conditional_is_position_dependent(name, args) {
             self.conditional_results.insert(line_no, result);
         }
         Ok(result)
@@ -2582,77 +2763,25 @@ impl Assembler {
     fn eval_conditional_later(
         &self,
         name: &str,
-        arg: &str,
+        args: &[String],
         line_no: usize,
     ) -> Result<bool, AsmError> {
-        if Self::conditional_is_position_dependent(name)
+        if Self::conditional_is_position_dependent(name, args)
             && let Some(cached) = self.conditional_results.get(&line_no)
         {
             return Ok(*cached);
         }
-        self.eval_conditional(name, arg, line_no)
+        self.eval_conditional(name, args, line_no)
     }
 
-    fn eval_conditional(&self, name: &str, arg: &str, line_no: usize) -> Result<bool, AsmError> {
-        match name {
-            "ifdef" | "ifndef" | "ifd" | "ifnd" => {
-                let sym = arg.trim();
-                let defined = self.symbols.contains(sym);
-                Ok(if name == "ifdef" || name == "ifd" {
-                    defined
-                } else {
-                    !defined
-                })
-            }
-            "ifc" | "ifnc" => {
-                // IFC/IFNC compares two comma-separated strings
-                let parts: Vec<&str> = arg.splitn(2, ',').collect();
-                if parts.len() < 2 {
-                    return Err(AsmError::with_line(
-                        format!("{} requires two comma-separated strings", name),
-                        line_no,
-                    ));
-                }
-                let s1 = crate::directives::strip_quotes(parts[0].trim());
-                let s2 = crate::directives::strip_quotes(parts[1].trim());
-                let equal = s1 == s2;
-                Ok(if name == "ifc" { equal } else { !equal })
-            }
-            "if" | "ifne" => {
-                let val = evaluate_expr_str(arg, &self.symbols, self.pc)
-                    .map_err(|e| AsmError::with_line(e.message, line_no))?;
-                Ok(val != 0)
-            }
-            "ifeq" => {
-                let val = evaluate_expr_str(arg, &self.symbols, self.pc)
-                    .map_err(|e| AsmError::with_line(e.message, line_no))?;
-                Ok(val == 0)
-            }
-            "ifgt" => {
-                let val = evaluate_expr_str(arg, &self.symbols, self.pc)
-                    .map_err(|e| AsmError::with_line(e.message, line_no))?;
-                Ok(val > 0)
-            }
-            "iflt" => {
-                let val = evaluate_expr_str(arg, &self.symbols, self.pc)
-                    .map_err(|e| AsmError::with_line(e.message, line_no))?;
-                Ok(val < 0)
-            }
-            "ifge" => {
-                let val = evaluate_expr_str(arg, &self.symbols, self.pc)
-                    .map_err(|e| AsmError::with_line(e.message, line_no))?;
-                Ok(val >= 0)
-            }
-            "ifle" => {
-                let val = evaluate_expr_str(arg, &self.symbols, self.pc)
-                    .map_err(|e| AsmError::with_line(e.message, line_no))?;
-                Ok(val <= 0)
-            }
-            _ => Err(AsmError::with_line(
-                format!("unknown conditional: {}", name),
-                line_no,
-            )),
-        }
+    fn eval_conditional(
+        &self,
+        name: &str,
+        args: &[String],
+        line_no: usize,
+    ) -> Result<bool, AsmError> {
+        conditional_holds(name, args, &self.symbols, self.pc)
+            .map_err(|e| AsmError::with_line(e.message, line_no))
     }
 
     /// Set the source root directory for INCLUDE/INCBIN resolution.
@@ -2831,6 +2960,18 @@ impl Assembler {
     ///
     /// Off by default so output matches what Motorola-syntax assemblers
     /// emit without optimization.
+    /// Assemble for a file the loader relocates, where the address of a
+    /// label has to stay a full 32-bit field.
+    pub fn set_relocatable(&mut self, on: bool) {
+        self.symbols.relocatable = on;
+    }
+
+    /// Do not print `PRINTT`/`PRINTV` output, as when the same source is
+    /// assembled again.
+    pub fn set_quiet(&mut self, on: bool) {
+        self.quiet = on;
+    }
+
     pub fn set_optimize(&mut self, on: bool) {
         self.symbols.set_optimize_absolute(on);
     }
@@ -2858,8 +2999,12 @@ impl Assembler {
     /// source order, so both passes derive the same scope for the same
     /// line. Also updates the symbol table's scope, which is what every
     /// lookup path consults.
-    fn track_label_scope(&mut self, name: &str) {
-        if !is_local_label(name) {
+    /// Only labels count: a constant between two of them ends no routine.
+    fn track_label_scope(&mut self, line: &ParsedLine) {
+        if let Some(name) = &line.label
+            && !is_local_label(name)
+            && !names_a_value(line)
+        {
             self.current_global_label = Some(name.to_string());
             self.symbols
                 .set_local_scope(self.current_global_label.clone());
@@ -2891,474 +3036,6 @@ impl Assembler {
         Ok(bytes)
     }
 
-    /// Pre-process macros: collect definitions and expand invocations.
-    /// Also handles END directive (strips remaining source) and
-    /// repetitive constructs.
-    /// Returns expanded source text.
-    /// Expand macros, REPT/IRP/IRPC, etc. Runs [`Self::macro_preprocess_pass`]
-    /// repeatedly: a single pass only expands invocations of macros already
-    /// known at the point they're scanned, so a macro that calls another
-    /// macro previously came out as a literal "unknown mnemonic" error —
-    /// the body of the outer macro was substituted in but never re-scanned
-    /// for invocations of its own. Bounded by MAX_MACRO_EXPANSION_DEPTH
-    /// (rather than iterating until the output stops changing) as the
-    /// termination guard against runaway/self-recursive macro expansion,
-    /// since comparing successive outputs for equality doesn't by itself
-    /// distinguish "fully expanded" from "still changing forever".
-    fn macro_preprocess(&mut self, source: &str) -> String {
-        self.expansion_errors.clear();
-        let expanded = self.macro_preprocess_rounds(source);
-        for (message, line) in std::mem::take(&mut self.expansion_errors) {
-            self.errors.error(message, Some(line + 1));
-        }
-        expanded
-    }
-
-    fn macro_preprocess_rounds(&mut self, source: &str) -> String {
-        const MAX_MACRO_EXPANSION_DEPTH: usize = 64;
-        // Definitions must persist across passes, not just within one:
-        // a macro's `MACRO...ENDM` block is consumed (removed from the
-        // text) by the pass that defines it, so a later pass re-scanning
-        // the *expanded* body for further invocations has no text left
-        // to rediscover that definition from — it must still be in
-        // self.macro_definitions from the pass that originally parsed it.
-        self.macro_definitions.clear();
-        self.macro_unique_counter = 0;
-        self.expansion_used = (0, 0);
-        let mut current = source.to_string();
-        // Each pass reads the whole text again, so the passes are bounded
-        // by the lines read as well as by their number: a nest of IRP
-        // blocks that adds a little every pass would otherwise rescan the
-        // text 64 times. The limit grows with the source, so a large
-        // program keeps several full passes.
-        let work_limit = (MAX_EXPANDED_LINES / 2).max(4 * source.lines().count());
-        let mut work = 0usize;
-        for _ in 0..MAX_MACRO_EXPANSION_DEPTH {
-            work += current.lines().count();
-            if work > work_limit {
-                break;
-            }
-            let (next, any_macro_invoked) = self.macro_preprocess_pass(&current);
-            if !any_macro_invoked {
-                return next;
-            }
-            current = next;
-        }
-        self.errors.warning(
-            format!(
-                "macro expansion did not terminate within {MAX_MACRO_EXPANSION_DEPTH} passes \
-                 or {work_limit} lines read (possible unbounded recursion)"
-            ),
-            None,
-        );
-        current
-    }
-
-    /// Whether a repeated body holds something a further pass expands: a
-    /// nested REPT/IRP/IRPC or a call of a macro defined so far.
-    fn body_may_expand(&self, body: &[(String, usize)]) -> bool {
-        body.iter().any(|(line, _)| {
-            let (_, mnemonic, _, _) = split_line(line);
-            matches!(mnemonic.as_str(), "rept" | "irp" | "irpc")
-                || self.macro_definitions.contains_key(&mnemonic)
-        })
-    }
-
-    /// Single pass of macro/REPT/IRP/IRPC expansion. Returns the expanded
-    /// source and whether anything was expanded, so the caller knows
-    /// whether another pass could find newly exposed invocations: a macro
-    /// body or a REPT/IRP/IRPC body can hold a nested REPT or a macro call.
-    fn macro_preprocess_pass(&mut self, source: &str) -> (String, bool) {
-        // Errors of earlier rounds point at lines of this round's input.
-        let carried = std::mem::take(&mut self.expansion_errors);
-        let mut any_macro_invoked = false;
-        let mut consts = SymbolTable::new();
-        let mut output: Vec<String> = Vec::new();
-        let lines: Vec<&str> = source.lines().collect();
-        let mut i = 0;
-        // For every line pushed to `output`, which input line it came
-        // from, plus the macro it was expanded out of. Composed with the
-        // running source map at the end of the pass so the origin
-        // survives however many expansion rounds it takes.
-        let mut trace: Vec<(usize, Option<String>)> = Vec::new();
-
-        while i < lines.len() {
-            if self.expansion_used.0 == usize::MAX {
-                return (String::new(), false);
-            }
-            let raw = lines[i];
-            // Check for MACRO definition via proper parsing
-            let (lbl1, mnemonic1, size1, operands1) = split_line(raw);
-            // Constants defined so far, for REPT counts: pass 1 has not run
-            // yet, so `n EQU 3 / REPT n` needs its own small table.
-            if let Some(name) = &lbl1
-                && matches!(mnemonic1.as_str(), "equ" | "set" | "=")
-                && let Ok(v) = evaluate_expr_str(&operands1.join(","), &consts, 0)
-            {
-                consts.force_set(name, v as u32, None);
-            }
-            if mnemonic1 == "macro"
-                && let Some(mname) = lbl1
-            {
-                let params: Vec<String> = operands1;
-                let macro_line = i;
-                i += 1;
-                // The body ends at the first line whose mnemonic is ENDM,
-                // so a label or a comment on that line does not hide it.
-                let mut body = Vec::new();
-                while i < lines.len() && split_line(lines[i]).1 != "endm" {
-                    body.push(lines[i].to_string());
-                    i += 1;
-                }
-                if i < lines.len() {
-                    i += 1; // skip ENDM
-                } else {
-                    self.error_at_input(
-                        format!("MACRO {mname} without ENDM"),
-                        macro_line,
-                        &mut output,
-                        &mut trace,
-                    );
-                }
-                // A macro named like a directive can never be invoked:
-                // the expansion check below skips anything that parses as
-                // a directive, so `DATA MACRO ... ENDM` was stored and
-                // then silently ignored at every call site, assembling to
-                // nothing at all. Say so where the name is chosen.
-                if is_directive_name(&mname.to_lowercase()) {
-                    self.errors.error(
-                        format!(
-                            "macro name '{mname}' clashes with the directive of the same name \
-                             and could never be invoked — choose another name"
-                        ),
-                        Some(i),
-                    );
-                    continue;
-                }
-                self.macro_definitions
-                    .entry(mname.to_lowercase())
-                    .and_modify(|def| {
-                        def.params = params.clone();
-                        def.body = body.clone();
-                    })
-                    .or_insert(MacroDefinition {
-                        name: mname,
-                        params,
-                        body,
-                    });
-                continue;
-            }
-
-            // A terminator that no MACRO/REPT/IRP/IRPC above consumed
-            // closes nothing: most likely its opening line is misspelt.
-            if mnemonic1 == "endm" || mnemonic1 == "endr" {
-                self.error_at_input(
-                    format!("{} without MACRO or REPT", mnemonic1.to_uppercase()),
-                    i,
-                    &mut output,
-                    &mut trace,
-                );
-                i += 1;
-                continue;
-            }
-
-            // --- REPT: repeat block N times ---
-            if mnemonic1 == "rept" && !operands1.is_empty() {
-                let repeat_line = i;
-                // Any constant expression over symbols defined above. A
-                // malformed count is reported, not taken as zero: the body
-                // would otherwise vanish or be emitted once, unguarded.
-                let count = match evaluate_expr_str(&operands1[0], &consts, 0)
-                    .ok()
-                    .and_then(|n| usize::try_from(n).ok())
-                {
-                    Some(n) => n,
-                    None => {
-                        self.error_at_input(
-                            format!("invalid REPT count: '{}'", operands1[0]),
-                            i,
-                            &mut output,
-                            &mut trace,
-                        );
-                        // Skip the body too, or its ENDR is reported as
-                        // closing nothing.
-                        i += 1;
-                        let _ = collect_block(&lines, &mut i);
-                        continue;
-                    }
-                };
-
-                // Collect body until the matching ENDR, or ENDM, which
-                // Devpac-style sources close a REPT with as well. A
-                // MACRO definition inside the body nests like a REPT,
-                // since its own ENDM must not end the block.
-                i += 1;
-                let Some(body) = collect_block(&lines, &mut i) else {
-                    self.error_at_input(
-                        format!("{} without ENDR", mnemonic1.to_uppercase()),
-                        repeat_line,
-                        &mut output,
-                        &mut trace,
-                    );
-                    continue;
-                };
-
-                if let Some(ref lbl) = lbl1 {
-                    output.push(format!("{} EQU $", lbl));
-                    trace.push((repeat_line, None));
-                }
-
-                let body_bytes: usize = body.iter().map(|(l, _)| l.len() + 1).sum();
-                if !spend_expansion(
-                    &mut self.expansion_used,
-                    &mut self.errors,
-                    count.saturating_mul(body.len()),
-                    count.saturating_mul(body_bytes),
-                    repeat_line + 1,
-                ) {
-                    continue;
-                }
-                for _ in 0..count {
-                    for (line, input_line) in &body {
-                        output.push(line.clone());
-                        trace.push((*input_line, None));
-                    }
-                }
-                // A nested REPT/IRP or a macro call in the body is only
-                // expanded by the next pass.
-                any_macro_invoked |= count > 0 && self.body_may_expand(&body);
-                continue;
-            }
-
-            // --- IRP: iterate over list of values ---
-            if mnemonic1 == "irp" && operands1.len() >= 2 {
-                let repeat_line = i;
-                let mut param_name = operands1[0].clone();
-                if let Some(stripped) = param_name.strip_prefix('\\') {
-                    param_name = stripped.to_string();
-                }
-                let values: Vec<String> = operands1[1..].to_vec();
-
-                i += 1;
-                let Some(body) = collect_block(&lines, &mut i) else {
-                    self.error_at_input(
-                        format!("{} without ENDR", mnemonic1.to_uppercase()),
-                        repeat_line,
-                        &mut output,
-                        &mut trace,
-                    );
-                    continue;
-                };
-
-                if let Some(ref lbl) = lbl1 {
-                    output.push(format!("{} EQU $", lbl));
-                    trace.push((repeat_line, None));
-                }
-
-                let body_bytes: usize = body.iter().map(|(l, _)| l.len() + 1).sum();
-                if !spend_expansion(
-                    &mut self.expansion_used,
-                    &mut self.errors,
-                    values.len().saturating_mul(body.len()),
-                    values.len().saturating_mul(body_bytes),
-                    repeat_line + 1,
-                ) {
-                    continue;
-                }
-                let key = format!("\\{}", param_name);
-                for value in &values {
-                    for (line, input_line) in &body {
-                        output.push(line.replace(&key, value));
-                        trace.push((*input_line, None));
-                    }
-                }
-                any_macro_invoked |= !values.is_empty() && self.body_may_expand(&body);
-                continue;
-            }
-
-            // --- IRPC: iterate over characters of a string ---
-            if mnemonic1 == "irpc" && operands1.len() >= 2 {
-                let repeat_line = i;
-                let mut param_name = operands1[0].clone();
-                if let Some(stripped) = param_name.strip_prefix('\\') {
-                    param_name = stripped.to_string();
-                }
-                let chars: Vec<char> = operands1[1].chars().collect();
-
-                i += 1;
-                let Some(body) = collect_block(&lines, &mut i) else {
-                    self.error_at_input(
-                        format!("{} without ENDR", mnemonic1.to_uppercase()),
-                        repeat_line,
-                        &mut output,
-                        &mut trace,
-                    );
-                    continue;
-                };
-
-                if let Some(ref lbl) = lbl1 {
-                    output.push(format!("{} EQU $", lbl));
-                    trace.push((repeat_line, None));
-                }
-
-                let body_bytes: usize = body.iter().map(|(l, _)| l.len() + 1).sum();
-                if !spend_expansion(
-                    &mut self.expansion_used,
-                    &mut self.errors,
-                    chars.len().saturating_mul(body.len()),
-                    chars.len().saturating_mul(body_bytes),
-                    repeat_line + 1,
-                ) {
-                    continue;
-                }
-                let key = format!("\\{}", param_name);
-                for ch in &chars {
-                    for (line, input_line) in &body {
-                        output.push(line.replace(&key, &ch.to_string()));
-                        trace.push((*input_line, None));
-                    }
-                }
-                any_macro_invoked |= !chars.is_empty() && self.body_may_expand(&body);
-                continue;
-            }
-
-            // Detect macro invocation
-            if !mnemonic1.is_empty()
-                && mnemonic1 != "macro"
-                && mnemonic1 != "endm"
-                && !is_directive_name(&mnemonic1)
-                && let Some(def) = self.macro_definitions.get(&mnemonic1.to_lowercase())
-            {
-                // Expand macro
-                let mname_key = mnemonic1.to_lowercase();
-                let body_bytes: usize = def.body.iter().map(|l| l.len() + 1).sum();
-                if !spend_expansion(
-                    &mut self.expansion_used,
-                    &mut self.errors,
-                    def.body.len(),
-                    body_bytes,
-                    i + 1,
-                ) {
-                    return (String::new(), false);
-                }
-                any_macro_invoked = true;
-                self.macro_unique_counter += 1;
-                let unique_id = self.macro_unique_counter;
-
-                // The arguments by position: an empty one holds its place,
-                // so `m ,,5` sets \3 and not \1.
-                let arguments: Vec<String> = split_line_positional(raw)
-                    .3
-                    .iter()
-                    .map(|a| macro_argument(a).to_string())
-                    .collect();
-
-                // Build substitution map: \1..\9 from the arguments + \@
-                //
-                // All nine slots are always substituted, with the empty
-                // string for arguments the invocation didn't supply. That
-                // is what makes the standard optional-argument idiom work:
-                //
-                //     LIBINIT   MACRO   * [baseOffset]
-                //               IFC     '\1',''
-                //
-                // Leaving unsupplied slots as a literal `\1` (the previous
-                // behaviour) meant the IFC compared against the raw text,
-                // took the wrong branch, and left `SET \1` in the output —
-                // "invalid SET expression: unexpected character '\'".
-                let mut subs: Vec<(String, String)> = Vec::new();
-                for idx in 0..9 {
-                    let actual = arguments.get(idx).cloned().unwrap_or_default();
-                    subs.push((format!("\\{}", idx + 1), actual));
-                }
-                // Named params: \paramname — same rule, an unsupplied
-                // one substitutes to empty rather than staying literal.
-                for (idx, pname) in def.params.iter().enumerate() {
-                    let actual = arguments.get(idx).cloned().unwrap_or_default();
-                    subs.push((format!("\\{}", pname), actual));
-                }
-                // \@ → unique label fragment, with a leading underscore so
-                // the result is a valid identifier even when `\@` is used
-                // as a *prefix*. The Amiga system headers do exactly that
-                // (`\@BITDEF SET 1<<\3` in exec/types.i), and a bare
-                // `0001BITDEF` is not a legal label — it parsed as an
-                // unknown mnemonic and stopped the assembly. The reference
-                // substitutes `_000001` for the same reason.
-                subs.push(("\\@".to_string(), format!("_{:06}", unique_id)));
-                // \0 is the size the invocation was given (`m.w` -> `w`),
-                // \# its argument count (Devpac; NARG below is the same).
-                subs.push(("\\0".to_string(), size1.clone()));
-                subs.push(("\\#".to_string(), arguments.len().to_string()));
-
-                // Label on invocation line becomes an EQU
-                if let Some(ref lbl) = lbl1 {
-                    output.push(format!("{} EQU $", lbl));
-                    trace.push((i, None));
-                }
-
-                // Expand each body line (MEXIT/EXITM stops expansion)
-                for body_line in &def.body {
-                    let mut expanded = body_line.clone();
-                    for (from, to) in &subs {
-                        expanded = expanded.replace(from.as_str(), to.as_str());
-                    }
-                    let expanded = replace_word(&expanded, "narg", &arguments.len().to_string());
-                    let (_lbl, mne, _, _) = split_line(&expanded);
-                    if mne == "mexit" || mne == "exitm" {
-                        break;
-                    }
-                    output.push(expanded);
-                    // Every expanded line points back at the invocation,
-                    // which is the line a reader can actually navigate to.
-                    trace.push((i, Some(mname_key.clone())));
-                }
-
-                i += 1;
-                continue;
-            }
-
-            // Handle END - truncate remaining source
-            if mnemonic1 == "end" {
-                break;
-            }
-
-            output.push(raw.to_string());
-            trace.push((i, None));
-            i += 1;
-        }
-
-        debug_assert_eq!(output.len(), trace.len());
-        // Follow each earlier error's line into this round's output. The
-        // line is a placeholder comment, passed through exactly once.
-        for (message, line) in carried {
-            if let Some(out) = trace.iter().position(|(input, _)| *input == line) {
-                self.expansion_errors.push((message, out));
-            }
-        }
-        // Compose this pass's trace with the map built so far, so an
-        // origin survives however many expansion rounds a source needs.
-        if !self.source_map.is_empty() {
-            let previous = std::mem::take(&mut self.source_map);
-            self.source_map = trace
-                .iter()
-                .map(|(input_line, macro_name)| {
-                    let mut origin = previous
-                        .get(*input_line)
-                        .cloned()
-                        .unwrap_or_else(|| SourceOrigin::top_level(*input_line + 1));
-                    // The innermost macro wins: it is the one whose body
-                    // the line is actually in.
-                    if origin.macro_name.is_none() {
-                        origin.macro_name = macro_name.clone();
-                    }
-                    origin
-                })
-                .collect();
-        }
-
-        (output.join("\n"), any_macro_invoked)
-    }
-
     /// Run the two-pass assembly process.
     ///
     /// The returned error, when there is one, is also the last error in
@@ -3376,15 +3053,7 @@ impl Assembler {
     }
 
     fn assemble_inner(&mut self, source: &str) -> Result<(), AsmError> {
-        // INCLUDE is expanded first: an included file may define the
-        // macros, constants and structures the rest of the source uses,
-        // so it has to be in place before macro expansion and parsing.
-        self.included_files.clear();
-        self.include_conditional_depth = 0;
-        self.dependencies.clear();
-        self.source_map.clear();
-        let included = self.expand_includes(source, 0, None)?;
-        let expanded = self.macro_preprocess(&included);
+        let expanded = self.expand_source(source)?;
         // An expansion error fails the run anyway; assembling the partial
         // text would only add consequential errors and cost.
         if let Some(e) = self.take_last_error() {
@@ -3470,165 +3139,7 @@ impl Assembler {
 
     /// Test/diagnostic hook: run include + macro expansion only.
     pub fn debug_expand(&mut self, source: &str) -> Result<String, AsmError> {
-        self.included_files.clear();
-        self.include_conditional_depth = 0;
-        self.source_map.clear();
-        let included = self.expand_includes(source, 0, None)?;
-        Ok(self.macro_preprocess(&included))
-    }
-
-    /// Recursively splice `INCLUDE 'file'` directives into the source.
-    ///
-    /// Runs before macro expansion so an included file can define macros.
-    /// `depth` bounds recursion; a file that includes itself (directly or
-    /// through a chain) would otherwise expand forever.
-    ///
-    /// Each file is spliced in **at most once** per assembly. The Amiga
-    /// system headers include their dependencies unconditionally-looking
-    /// but guard the *contents* with `IFND FOO_I` / `ENDC`, relying on the
-    /// symbol being set by the first inclusion. That guard can't work here:
-    /// this expansion runs before pass 1 evaluates any conditional, so the
-    /// text would be spliced in repeatedly and the second copy's `EQU`s
-    /// would collide ("symbol 'LN' already defined"). Including once has
-    /// the same net effect the guards are written to achieve.
-    fn expand_includes(
-        &mut self,
-        source: &str,
-        depth: usize,
-        current_file: Option<String>,
-    ) -> Result<String, AsmError> {
-        const MAX_INCLUDE_DEPTH: usize = 64;
-
-        // INCDIR has to be handled here rather than in pass 1: includes are
-        // expanded in this separate sweep, so by the time pass 1 sees an
-        // `incdir` line the `include` below it has already been resolved —
-        // and failed.
-        if !source
-            .lines()
-            .any(|l| matches!(split_line(l).1.as_str(), "include" | "incdir"))
-        {
-            // Nothing to splice, but the lines still have to reach the
-            // source map — this is the path every included file takes
-            // once its own nested includes are done, and skipping it left
-            // the included lines with no recorded origin at all.
-            self.source_map
-                .extend((1..=source.lines().count()).map(|line| SourceOrigin {
-                    file: current_file.clone(),
-                    line,
-                    macro_name: None,
-                }));
-            return Ok(source.to_string());
-        }
-        if depth >= MAX_INCLUDE_DEPTH {
-            return Err(AsmError::new(format!(
-                "INCLUDE nested more than {} levels deep (circular include?)",
-                MAX_INCLUDE_DEPTH
-            )));
-        }
-
-        let mut out = String::with_capacity(source.len());
-        for (idx, raw) in source.lines().enumerate() {
-            // Record where this line came from before any branch below
-            // may splice other content in its place.
-            let origin = SourceOrigin {
-                file: current_file.clone(),
-                line: idx + 1,
-                macro_name: None,
-            };
-            let (_, mnemonic, size, operands) = split_line(raw);
-            match mnemonic.as_str() {
-                "if" | "ifeq" | "ifne" | "ifgt" | "iflt" | "ifge" | "ifle" | "ifdef" | "ifndef"
-                | "ifd" | "ifnd" => self.include_conditional_depth += 1,
-                "endc" | "endif" => {
-                    self.include_conditional_depth =
-                        self.include_conditional_depth.saturating_sub(1)
-                }
-                _ => {}
-            }
-            if mnemonic == "incdir" {
-                // Register the search path and keep the line: pass 1 sees it
-                // again as a no-op, and dropping it here would change line
-                // numbers in diagnostics.
-                let args = build_directive_args(&None, &size, &operands);
-                if let Some(arg) = args.first() {
-                    let dir = strip_quotes(arg.trim()).to_string();
-                    let path = if std::path::Path::new(&dir).is_absolute() {
-                        std::path::PathBuf::from(&dir)
-                    } else {
-                        self.source_root.join(dir)
-                    };
-                    if !self.include_paths.contains(&path) {
-                        self.include_paths.push(path);
-                    }
-                }
-                out.push_str(raw);
-                out.push('\n');
-                self.source_map.push(origin);
-                continue;
-            }
-            if mnemonic != "include" {
-                out.push_str(raw);
-                out.push('\n');
-                self.source_map.push(origin);
-                continue;
-            }
-
-            let args = build_directive_args(&None, &size, &operands);
-            let filename = args
-                .first()
-                .map(|a| strip_quotes(a).to_string())
-                .ok_or_else(|| here("INCLUDE requires a filename", &current_file, idx + 1))?;
-            // These are raised while the file is still being expanded, so
-            // the line already counts within it and there is no source map
-            // to translate through yet. `here` marks the location final.
-            let path = resolve_include_path_in(&filename, &self.source_root, &self.include_paths)
-                .map_err(|e| here(e.message, &current_file, idx + 1))?;
-
-            // Already pulled in? Drop the directive and move on. But
-            // conditionals are not evaluated yet, so a file pulled in only
-            // inside an `IF` may never have been assembled: an unconditional
-            // INCLUDE of it is kept. (Header guards keep the repeat
-            // harmless when the earlier one was assembled after all.)
-            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            let conditional = self.include_conditional_depth > 0;
-            match self.included_files.get(&canonical) {
-                Some(&was_conditional) if !was_conditional || conditional => continue,
-                _ => {}
-            }
-            self.included_files.insert(canonical, conditional);
-            self.dependencies.push(path.clone());
-            // Not the canonical path: on Windows that carries a `\\?\`
-            // prefix no editor uses, so a debugger could not match it.
-            let absolute = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
-            let content = match self.file_overlays.get(&absolute) {
-                Some(text) => text.clone(),
-                None => crate::directives::read_source_file(&path).map_err(|e| {
-                    here(
-                        format!("cannot read include '{}': {}", path.display(), e),
-                        &current_file,
-                        idx + 1,
-                    )
-                })?,
-            };
-            self.include_paths_resolved
-                .insert(filename.clone(), absolute);
-
-            // Resolve nested includes relative to the including file's own
-            // directory, the way C-style include search works — the Amiga
-            // headers include their siblings by bare name.
-            let saved_root = self.source_root.clone();
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                self.source_root = parent.to_path_buf();
-            }
-            let nested = self.expand_includes(&content, depth + 1, Some(filename.clone()));
-            self.source_root = saved_root;
-
-            out.push_str(&nested?);
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        Ok(out)
+        self.expand_source(source)
     }
 
     // -----------------------------------------------------------------------
@@ -3662,7 +3173,8 @@ impl Assembler {
             return Ok(());
         }
         if let Some(arg) = args.first() {
-            let cpu = arg.trim().trim_start_matches("mc").to_lowercase();
+            let cpu = arg.trim().to_lowercase();
+            let cpu = cpu.trim_start_matches("mc").to_string();
             self.any_cpu = cpu == "any";
             if self.any_cpu {
                 self.cpu = "68060".to_string();
@@ -3698,88 +3210,40 @@ impl Assembler {
             // Establish the label scope before the conditional handling
             // below can `continue` past it, mirroring pass 2 so both
             // passes resolve a given line's local labels identically.
-            if let Some(ref label) = line.label {
-                self.track_label_scope(label);
+            let active = self.is_conditional_active();
+            if active {
+                self.track_label_scope(line);
             }
 
             // Handle IF/ELSE/ENDIF always (manage conditional stack)
-            if let LineType::Directive { name, args } = &line.line_type {
-                match name.as_str() {
-                    "ifc" | "ifnc" => {
-                        let arg = args.join(",");
-                        // A skipped block's condition is not evaluated: it
-                        // may name symbols that only its own branch defines.
-                        let result = self.is_conditional_active()
-                            && self.eval_conditional_pass1(name, &arg, line.line_no)?;
-                        self.conditional_stack.push(result, line.line_no);
-                        if let Some(ref label) = line.label {
-                            let name = self.qualify_label(label);
-                            let section = self.sections.current_section().map(|s| s.kind.name());
-                            self.symbols.define_in_section(
-                                &name,
-                                self.pc,
-                                Some(line.line_no),
-                                section,
-                            )?;
-                        }
-                        continue;
-                    }
-                    "if" | "ifeq" | "ifne" | "ifgt" | "iflt" | "ifge" | "ifle" | "ifdef"
-                    | "ifndef" | "ifd" | "ifnd" => {
-                        let arg = args.first().map(|s| s.as_str()).unwrap_or("");
-                        let result = self.is_conditional_active()
-                            && self.eval_conditional_pass1(name, arg, line.line_no)?;
-                        self.conditional_stack.push(result, line.line_no);
-                        if let Some(ref label) = line.label {
-                            let name = self.qualify_label(label);
-                            let section = self.sections.current_section().map(|s| s.kind.name());
-                            self.symbols.define_in_section(
-                                &name,
-                                self.pc,
-                                Some(line.line_no),
-                                section,
-                            )?;
-                        }
-                        continue;
-                    }
-                    "else" => {
-                        self.conditional_stack
-                            .flip()
-                            .map_err(|e| AsmError::with_line(e, line.line_no))?;
-                        if let Some(ref label) = line.label {
-                            let name = self.qualify_label(label);
-                            let section = self.sections.current_section().map(|s| s.kind.name());
-                            self.symbols.define_in_section(
-                                &name,
-                                self.pc,
-                                Some(line.line_no),
-                                section,
-                            )?;
-                        }
-                        continue;
-                    }
-                    "endif" | "endc" => {
-                        self.conditional_stack
-                            .pop()
-                            .map_err(|e| AsmError::with_line(e, line.line_no))?;
-                        if let Some(ref label) = line.label {
-                            let name = self.qualify_label(label);
-                            let section = self.sections.current_section().map(|s| s.kind.name());
-                            self.symbols.define_in_section(
-                                &name,
-                                self.pc,
-                                Some(line.line_no),
-                                section,
-                            )?;
-                        }
-                        continue;
-                    }
-                    _ => {}
+            if let LineType::Directive { name, args } = &line.line_type
+                && is_conditional(name)
+            {
+                if active && let Some(ref label) = line.label {
+                    self.define_label(label, self.pc, line.line_no)?;
                 }
+                match name.as_str() {
+                    "else" => self
+                        .conditional_stack
+                        .flip()
+                        .map_err(|e| AsmError::with_line(e, line.line_no))?,
+                    "endif" | "endc" => self
+                        .conditional_stack
+                        .pop()
+                        .map_err(|e| AsmError::with_line(e, line.line_no))?,
+                    // A skipped block's condition is not evaluated: it may
+                    // name symbols that only its own branch defines.
+                    _ => {
+                        let result =
+                            active && self.eval_conditional_pass1(name, args, line.line_no)?;
+                        self.conditional_stack.push(result, line.line_no);
+                    }
+                }
+                continue;
             }
 
             // Skip lines inside inactive conditional blocks
-            if !self.is_conditional_active() {
+            if !active {
                 continue;
             }
 
@@ -3791,23 +3255,24 @@ impl Assembler {
             // confusing in `--sym` output — and since the directive's own
             // `define` then found the name already taken and silently
             // gave up, every RS field came out as the current PC.
-            if let Some(ref label) = line.label {
-                let is_equ_or_set = matches!(&line.line_type,
-                    LineType::Directive { name, .. }
-                    if name == "equ" || name == "set" || name == "equr" || name == "reg"
-                        || name == "rs"
-                );
-                if !is_equ_or_set {
-                    let name = self.qualify_label(label);
-                    let section = self.sections.current_section().map(|s| s.kind.name());
-                    self.symbols
-                        .define_in_section(&name, self.pc, Some(line.line_no), section)?;
-                    self.address_labels.insert(name);
-                }
+            if let Some(ref label) = line.label
+                && !names_a_value(line)
+            {
+                // An instruction is padded to an even address, and its
+                // label with it.
+                let pc = match line.line_type {
+                    LineType::Instruction { .. } => self.pc.next_multiple_of(2),
+                    _ => self.pc,
+                };
+                self.define_label(label, pc, line.line_no)?;
+                let name = self.qualify_label(label);
+                self.address_labels.insert(name);
             }
 
             // Calculate size for this line
-            let size = self.estimate_line_size(line)?;
+            let size = self
+                .estimate_line_size(line)
+                .map_err(|e| e.or_line(line.line_no))?;
             // The address space is 32 bits; a DS or ORG that runs past
             // its end must fail here, not wrap silently (or, with overflow
             // checks on, panic) and put every later label at a low address.
@@ -3882,6 +3347,7 @@ impl Assembler {
                         mnemonic: mnemonic.clone(),
                         target_text,
                         size_hint,
+                        explicit: size_hint != BranchSize::Any,
                         line_no: Some(line.line_no),
                         local_scope: self.current_global_label.clone(),
                         cpu_level: crate::ea_encode::cpu_level(&self.cpu),
@@ -3960,7 +3426,9 @@ impl Assembler {
         // past a multiple of `align`: PC ≡ offset (mod align). It used to
         // pad until PC + offset was a multiple instead, so `cnop 2,8` at 0
         // went to 6 rather than 2.
-        Ok(offset.wrapping_sub(self.pc) & (alignment - 1))
+        let padding = offset.wrapping_sub(self.pc) & (alignment - 1);
+        crate::directives::check_padding(padding, line_no)?;
+        Ok(padding)
     }
 
     fn estimate_directive_size(
@@ -3974,7 +3442,7 @@ impl Assembler {
             "org" => {
                 if let Some(arg) = args.first() {
                     let addr = evaluate_expr_str(arg, &self.symbols, self.pc)?;
-                    self.pc = addr as u32;
+                    self.pc = crate::directives::address32(addr, line_no)?;
                     Ok(0)
                 } else {
                     Err(AsmError::with_line(
@@ -4011,8 +3479,10 @@ impl Assembler {
                         line_no,
                     ));
                 }
-                self.register_aliases
-                    .insert(alias.to_uppercase(), value.trim().to_string());
+                let value = self.apply_register_aliases(value.trim());
+                self.alias_spelling
+                    .insert(alias.to_uppercase(), alias.clone());
+                self.register_aliases.insert(alias.clone(), value);
                 Ok(0)
             }
             "dc" => {
@@ -4150,7 +3620,7 @@ impl Assembler {
                     .checked_mul(count)
                     .filter(|&n| n <= MAX_DCB_BYTES)
                     .ok_or_else(|| AsmError::with_line("DCB size too large", line_no))?;
-                Ok(total.saturating_add(1) & !1)
+                Ok(total)
             }
             "end" => Ok(0),
             "fail" => {
@@ -4161,14 +3631,13 @@ impl Assembler {
             "warning" => {
                 let msg =
                     crate::directives::strip_quotes(args.first().map(|s| s.as_str()).unwrap_or(""));
-                self.errors
-                    .warning(format!("WARNING: {}", msg), Some(line_no));
+                self.warn_once(format!("WARNING: {}", msg), line_no);
                 Ok(0)
             }
             "error" => {
                 let msg =
                     crate::directives::strip_quotes(args.first().map(|s| s.as_str()).unwrap_or(""));
-                self.errors.error(format!("ERROR: {}", msg), Some(line_no));
+                self.error_once(format!("ERROR: {}", msg), line_no);
                 Ok(0)
             }
             "rs" => {
@@ -4181,12 +3650,13 @@ impl Assembler {
                     // Overwrite rather than define: the relaxation loop
                     // runs this repeatedly, and `define` silently no-ops
                     // on an existing name, freezing the offset.
-                    self.symbols.force_set(lbl, self.rs_counter, Some(line_no));
+                    self.symbols
+                        .set_constant(lbl, self.rs_counter, Some(line_no));
                 }
                 let total = element_size
                     .checked_mul(count)
                     .ok_or_else(|| AsmError::with_line("RS size too large", line_no))?;
-                self.rs_counter = self.rs_counter.wrapping_add(total);
+                self.rs_counter += i64::from(total);
                 Ok(0)
             }
             "rsreset" => {
@@ -4216,7 +3686,7 @@ impl Assembler {
             }
             "rsset" => {
                 if let Some(arg) = args.first() {
-                    self.rs_counter = evaluate_expr_str(arg, &self.symbols, self.pc)? as u32;
+                    self.rs_counter = evaluate_expr_str(arg, &self.symbols, self.pc)?;
                 }
                 Ok(0)
             }
@@ -4241,7 +3711,8 @@ impl Assembler {
             "offset" => {
                 // OFFSET sets PC without emitting code (like ORG but symbolic)
                 if let Some(arg) = args.first() {
-                    let addr = evaluate_expr_str(arg, &self.symbols, self.pc)? as u32;
+                    let addr = evaluate_expr_str(arg, &self.symbols, self.pc)?;
+                    let addr = crate::directives::address32(addr, line_no)?;
                     self.pc = addr;
                 }
                 Ok(0)
@@ -4352,14 +3823,89 @@ impl Assembler {
     /// Branches start optimistic (short) and grow to word/long if the target
     /// is out of range. After each relaxation pass, PC values are recalculated
     /// and the process repeats until no changes occur.
+    ///
+    /// A branch may have grown over code that shrank only later (`LEA` to
+    /// its PC-relative form), so the settled layout is tried again with
+    /// every word branch now in short range made short, as long as that
+    /// leaves fewer bytes.
     fn relax_branches(&mut self, lines: &[ParsedLine]) -> Result<(), AsmError> {
+        self.settle_branches(lines)?;
+        const MAX_RETRIES: usize = 8;
+        for _ in 0..MAX_RETRIES {
+            let settled: Vec<BranchSize> = self.branches.iter().map(|b| b.size_hint).collect();
+            let size = |s: &Self| -> u32 {
+                (s.branches.iter())
+                    .map(|b| branch_size_bytes(&b.mnemonic, &b.size_hint))
+                    .sum()
+            };
+            let before = size(self);
+            if !self.shorten_branches()? {
+                break;
+            }
+            if self.settle_branches(lines).is_ok() && size(self) < before {
+                continue;
+            }
+            // A branch that appeared under a changed condition has no
+            // counterpart; it starts over.
+            if settled.len() == self.branches.len() {
+                for (branch, size_hint) in self.branches.iter_mut().zip(settled) {
+                    branch.size_hint = size_hint;
+                }
+            }
+            self.settle_branches(lines)?;
+            break;
+        }
+        self.drop_stale_symbols(lines);
+        Ok(())
+    }
+
+    /// Make every word branch short whose target is in short range now.
+    /// Returns whether there was one.
+    fn shorten_branches(&mut self) -> Result<bool, AsmError> {
+        let mut any = false;
+        for i in 0..self.branches.len() {
+            let mut branch = self.branches[i].clone();
+            if branch.explicit || branch.size_hint != BranchSize::Word {
+                continue;
+            }
+            let pc = self.get_pc_for_line(branch.line_no)?.next_multiple_of(2);
+            self.symbols.set_local_scope(branch.local_scope.clone());
+            let text = branch.target_text.clone().unwrap_or_default();
+            let Ok(target) = evaluate_expr_str(&text, &self.symbols, pc) else {
+                continue;
+            };
+            let label = self.pc_relative_target(&text);
+            if is_pc_relaxable(&branch.mnemonic) && !label {
+                continue;
+            }
+            // Judge the word form as if it had never been chosen: the
+            // displacement is measured with it in place.
+            branch.size_hint = BranchSize::Any;
+            let wide = branch_size_bytes(&branch.mnemonic, &BranchSize::Word) as i32;
+            let any_size = branch_size_bytes(&branch.mnemonic, &BranchSize::Any) as i32;
+            let target = match label && target as u32 > pc {
+                true => (target as u32).wrapping_add_signed(any_size - wide),
+                false => target as u32,
+            };
+            if self.determine_branch_size(&branch, pc, target, label) == BranchSize::Short {
+                self.branches[i].size_hint = BranchSize::Short;
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
+    /// Run [`Self::determine_branch_size`] over all branches until the
+    /// layout is a fixed point.
+    fn settle_branches(&mut self, lines: &[ParsedLine]) -> Result<(), AsmError> {
         let mut changed = true;
         let mut iterations = 0;
-        const MAX_ITERATIONS: usize = 64;
+        // A chain of branches, each just in range, grows one per round.
+        let max_iterations = 64 + self.branches.len().min(1000);
         // `branch_for_line` and `get_pc_for_line` search by line.
         debug_assert!(self.branches.is_sorted_by_key(|b| b.line_no));
 
-        while changed && iterations < MAX_ITERATIONS {
+        while changed && iterations < max_iterations {
             changed = false;
             iterations += 1;
 
@@ -4370,43 +3916,34 @@ impl Assembler {
             // until the layout is a fixed point, not just the hints.
             let before = std::mem::take(&mut self.line_pcs);
             self.recalculate_pcs(lines);
+            // A condition that changed its result brings in branches pass 1
+            // skipped.
+            self.branches.sort_by_key(|b| b.line_no);
             if self.line_pcs != before {
                 changed = true;
             }
 
             // Check each branch (use index to avoid borrow conflicts)
             for i in 0..self.branches.len() {
-                let (mnemonic, line_no, size_hint, target_text, scope, cpu_level) = {
-                    let b = &self.branches[i];
-                    (
-                        b.mnemonic.clone(),
-                        b.line_no,
-                        b.size_hint,
-                        b.target_text.clone(),
-                        b.local_scope.clone(),
-                        b.cpu_level,
-                    )
-                };
-                let branch_pc = self.get_pc_for_line(line_no)?;
+                let branch = self.branches[i].clone();
+                let target_text = branch.target_text.as_deref();
+                let branch_pc = self.get_pc_for_line(branch.line_no)?.next_multiple_of(2);
                 // Resolve the target in the scope the branch was written
                 // in; `recalculate_pcs` above left the scope at the last
                 // label in the file, which is the wrong one for a local
                 // target and made every `BRA .local` fall back to a
                 // stale/absent address.
-                self.symbols.set_local_scope(scope);
+                self.symbols.set_local_scope(branch.local_scope.clone());
                 let target_addr = target_text
-                    .as_deref()
                     .and_then(|t| evaluate_expr_str(t, &self.symbols, branch_pc).ok())
                     .map(|v| v as u32);
 
                 if let Some(target) = target_addr {
-                    let label = self.pc_relative_target(target_text.as_deref().unwrap_or(""));
-                    let new_size = if is_pc_relaxable(&mnemonic) && !label {
+                    let label = self.pc_relative_target(target_text.unwrap_or(""));
+                    let new_size = if is_pc_relaxable(&branch.mnemonic) && !label {
                         BranchSize::Long
                     } else {
-                        self.determine_branch_size(
-                            &mnemonic, branch_pc, target, size_hint, label, cpu_level,
-                        )
+                        self.determine_branch_size(&branch, branch_pc, target, label)
                     };
 
                     if new_size != self.branches[i].size_hint {
@@ -4422,11 +3959,67 @@ impl Assembler {
             // addresses pass 1 did not budget for: a wrong image with a
             // wrong symbol table, which no warning makes acceptable.
             return Err(AsmError::new(format!(
-                "branch relaxation did not converge in {MAX_ITERATIONS} iterations"
+                "branch relaxation did not converge in {max_iterations} iterations"
             )));
         }
-
         Ok(())
+    }
+
+    /// Forget names pass 1 defined under a condition that the final
+    /// addresses turned false.
+    fn drop_stale_symbols(&mut self, lines: &[ParsedLine]) {
+        for line in lines {
+            let Some(label) = &line.label else { continue };
+            let defines = match &line.line_type {
+                LineType::Directive { name, .. } => !matches!(name.as_str(), "equr" | "reg" | "rs"),
+                _ => true,
+            };
+            if !defines {
+                continue;
+            }
+            let name = match names_a_value(line) {
+                true => label.clone(),
+                false => self.qualify_label(label),
+            };
+            if !self.live_symbols.contains(&name)
+                && self
+                    .symbols
+                    .get_exactly(&name)
+                    .is_some_and(|e| e.line_no == Some(line.line_no))
+            {
+                self.symbols.remove(&name);
+            }
+        }
+    }
+
+    /// Drop every SET symbol, at the start of a walk that evaluates each SET
+    /// again in source order.
+    fn forget_set_symbols(&mut self, lines: &[ParsedLine]) {
+        for line in lines {
+            if let (Some(label), LineType::Directive { name, .. }) = (&line.label, &line.line_type)
+                && name == "set"
+                && self.symbols.is_set(label)
+            {
+                self.symbols.remove(label);
+            }
+        }
+    }
+
+    /// Define a label of the current section.
+    fn define_label(&mut self, label: &str, pc: u32, line_no: usize) -> Result<(), AsmError> {
+        let name = self.qualify_label(label);
+        let section = self.sections.current_section().map(|s| s.kind.name());
+        self.symbols
+            .define_in_section(&name, pc, Some(line_no), section)
+    }
+
+    /// Give a label of the current section its address of this round.
+    fn move_label(&mut self, label: &str, pc: u32, line_no: usize) {
+        let name = self.qualify_label(label);
+        let section = self.sections.current_section().map(|s| s.kind.name());
+        self.symbols
+            .force_set_in_section(&name, pc, Some(line_no), section);
+        self.live_symbols.insert(name);
     }
 
     /// Recalculate PC values for all lines based on current branch sizes.
@@ -4440,49 +4033,42 @@ impl Assembler {
         // Rebuild the local-label scope from the top, as both passes do.
         self.current_global_label = None;
         self.symbols.set_local_scope(None);
+        self.forget_set_symbols(lines);
+
+        self.live_symbols.clear();
 
         for line in lines {
             self.line_pcs.push((line.line_no, self.pc));
-            if let Some(ref label) = line.label {
-                self.track_label_scope(label);
+            let active = cond_stack.active();
+            if active {
+                self.track_label_scope(line);
             }
 
-            // Handle conditional directives
-            let mut skip = false;
-            if let LineType::Directive { name, args } = &line.line_type {
+            if let LineType::Directive { name, args } = &line.line_type
+                && is_conditional(name)
+            {
+                if active && let Some(ref label) = line.label {
+                    self.move_label(label, self.pc, line.line_no);
+                }
                 match name.as_str() {
-                    "ifc" | "ifnc" => {
-                        let arg = args.join(",");
-                        let result = cond_stack.active()
-                            && self
-                                .eval_conditional_later(name, &arg, line.line_no)
-                                .unwrap_or(false);
-                        cond_stack.push(result, line.line_no);
-                        skip = true;
-                    }
-                    "if" | "ifeq" | "ifne" | "ifgt" | "iflt" | "ifge" | "ifle" | "ifdef"
-                    | "ifndef" | "ifd" | "ifnd" => {
-                        let arg = args.first().map(|s| s.as_str()).unwrap_or("");
-                        let result = cond_stack.active()
-                            && self
-                                .eval_conditional_later(name, arg, line.line_no)
-                                .unwrap_or(false);
-                        cond_stack.push(result, line.line_no);
-                        skip = true;
-                    }
                     "else" => {
                         let _ = cond_stack.flip();
-                        skip = true;
                     }
                     "endif" | "endc" => {
                         let _ = cond_stack.pop();
-                        skip = true;
                     }
-                    _ => {}
+                    _ => {
+                        let result = active
+                            && self
+                                .eval_conditional_later(name, args, line.line_no)
+                                .unwrap_or(false);
+                        cond_stack.push(result, line.line_no);
+                    }
                 }
+                continue;
             }
 
-            if !skip && cond_stack.active() {
+            if active {
                 // EQU/SET name a *value*, not a location, so they must be
                 // left alone here — overwriting them with the current PC
                 // turned every constant into its own address. Pass 1 has
@@ -4495,50 +4081,32 @@ impl Assembler {
                 // So does RS, whose label is a struct offset: this loop
                 // overwrites with `force_set`, so without the exemption it
                 // reset every RS field to the current PC on each pass.
-                let is_equ_or_set = matches!(&line.line_type,
-                    LineType::Directive { name, .. }
-                    if name == "equ" || name == "set" || name == "equr" || name == "reg"
-                        || name == "rs"
-                );
                 if let Some(ref label) = line.label
-                    && !is_equ_or_set
+                    && !names_a_value(line)
                 {
-                    // Each relaxation iteration recomputes PCs from scratch,
-                    // so re-defining an already-defined symbol here must
-                    // overwrite it rather than error out (define() would
-                    // silently no-op on iteration 2+, freezing the label at
-                    // its iteration-1 value even as branch sizes change).
-                    // Section must be preserved too (ELF/IEEE-695 output
-                    // rely on it), so use the section-aware overwrite.
-                    // Local labels must be qualified the same way pass 1
-                    // qualified them, or this writes a second, unscoped
-                    // entry (`.loop`) that later lookups find first.
-                    let name = self.qualify_label(label);
-                    let section = self.sections.current_section().map(|s| s.kind.name());
-                    self.symbols
-                        .force_set_in_section(&name, self.pc, Some(line.line_no), section);
+                    let pc = match line.line_type {
+                        LineType::Instruction { .. } => self.pc.next_multiple_of(2),
+                        _ => self.pc,
+                    };
+                    self.move_label(label, pc, line.line_no);
                 }
-                // An EQU is evaluated again each round as well: one that
-                // reads the location counter (`here EQU *`, the label a
-                // macro call's line carries) or a label (`len EQU
-                // end-start`) otherwise kept the address pass 1 estimated,
-                // before an instruction above it changed its size. Not one
-                // that reads a SET symbol: SET is not replayed here (the
-                // conditionals this loop evaluates read final values and
-                // need not take the blocks pass 1 took), so such an EQU
-                // keeps the value it got in pass 1, in source order. A
-                // failed evaluation keeps the previous value too.
+                // EQU and SET are evaluated again each round as well, in
+                // source order: one that reads the location counter (`here
+                // EQU *`) or a label (`len EQU end-start`) otherwise kept
+                // the address pass 1 estimated, before an instruction above
+                // it changed its size. A failed evaluation keeps the
+                // previous value.
                 if let Some(ref label) = line.label
                     && let LineType::Directive { name, args } = &line.line_type
-                    && name == "equ"
-                    && let Some(expr) = args.first()
-                    && !expr
-                        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '@')))
-                        .any(|word| self.symbols.is_set(word))
-                    && let Ok(value) = evaluate_expr_str(expr, &self.symbols, self.pc)
+                    && (name == "equ" || name == "set")
                 {
-                    self.symbols
-                        .force_set(label, value as u32, Some(line.line_no));
+                    self.live_symbols.insert(label.clone());
+                    if let Some(expr) = args.first()
+                        && let Ok(value) = evaluate_expr_str(expr, &self.symbols, self.pc)
+                    {
+                        self.symbols.set_constant(label, value, Some(line.line_no));
+                    }
+                    continue;
                 }
                 // estimate_line_size_with_branches (via estimate_line_size)
                 // updates self.pc directly for directives like ORG/SECTION
@@ -4558,7 +4126,7 @@ impl Assembler {
             && (is_branch_mnemonic(mnemonic) || is_pc_relaxable(mnemonic))
             && let Some(branch) = self.branch_for_line(line.line_no)
         {
-            return Ok(branch_size_bytes(&branch.mnemonic, &branch.size_hint));
+            return Ok(self.pc % 2 + branch_size_bytes(&branch.mnemonic, &branch.size_hint));
         }
         self.estimate_line_size(line)
     }
@@ -4602,13 +4170,13 @@ impl Assembler {
     /// shrinking back to Short reopens the same disp==0/-1 collision.
     fn determine_branch_size(
         &self,
-        mnemonic: &str,
+        branch: &BranchInfo,
         branch_pc: u32,
         target: u32,
-        hint: BranchSize,
         target_is_label: bool,
-        cpu_level: u8,
     ) -> BranchSize {
+        let mnemonic = branch.mnemonic.as_str();
+        let current = branch.size_hint;
         // DBcc always uses word displacement. `mnemonic` here is
         // lowercase (as produced by the parser), matching is_dbcc_mnemonic.
         if is_dbcc_mnemonic(mnemonic) {
@@ -4618,8 +4186,8 @@ impl Assembler {
         // An explicit suffix wins over both the range check and the
         // optimization setting — including Short, which the user asked
         // for by writing `.S`/`.B`.
-        if hint != BranchSize::Any {
-            return hint;
+        if branch.explicit {
+            return current;
         }
 
         // For BRA/BSR/Bcc, disp==0/-1 are excluded from the short range:
@@ -4634,7 +4202,7 @@ impl Assembler {
         // judged by the displacement it will have once chosen: `BRA next`
         // over nothing is 2 bytes to the next word-form instruction and 0
         // to the next short-form one, which the short form cannot encode.
-        let now = branch_size_bytes(mnemonic, &BranchSize::Any) as i32;
+        let now = branch_size_bytes(mnemonic, &current) as i32;
         let after = |form: BranchSize| -> i32 {
             let shrink = now - branch_size_bytes(mnemonic, &form) as i32;
             if target_is_label && target > branch_pc {
@@ -4643,7 +4211,10 @@ impl Assembler {
                 disp
             }
         };
-        let fits_short = |d: i32| (-128..=127).contains(&d) && d != 0 && d != -1;
+        // A size chosen in an earlier round is checked again: an alignment
+        // between the branch and its target can move them apart after all.
+        let may_be_short = matches!(current, BranchSize::Any | BranchSize::Short);
+        let fits_short = |d: i32| may_be_short && (-128..=127).contains(&d) && d != 0 && d != -1;
 
         if is_pc_relaxable(mnemonic) {
             // JSR/JMP become BSR/BRA, LEA/PEA take (d16,PC), whose
@@ -4651,7 +4222,9 @@ impl Assembler {
             // absolute long form stays, on every CPU.
             return if matches!(mnemonic, "jsr" | "jmp") && fits_short(after(BranchSize::Short)) {
                 BranchSize::Short
-            } else if (-32768..=32767).contains(&after(BranchSize::Word)) {
+            } else if current != BranchSize::Long
+                && (-32768..=32767).contains(&after(BranchSize::Word))
+            {
                 BranchSize::Word
             } else {
                 BranchSize::Long
@@ -4665,9 +4238,10 @@ impl Assembler {
         // suffix arrives here as a Short hint and is honoured either way.
         if self.symbols.optimize_absolute() && fits_short(after(BranchSize::Short)) {
             BranchSize::Short
-        } else if (-32768..=32767).contains(&disp) {
+        } else if current != BranchSize::Long && (-32768..=32767).contains(&after(BranchSize::Word))
+        {
             BranchSize::Word
-        } else if cpu_level < 2 {
+        } else if branch.cpu_level < 2 {
             // 68000 has no 32-bit branch displacement form; encode_bra/
             // encode_bsr/enc_bcc's word-form fallback will surface this
             // as an out-of-range error in pass 2 (matching the previous
@@ -4704,6 +4278,8 @@ impl Assembler {
         self.code.clear();
         self.image_start = None;
         self.wordsum = None;
+        self.odd_label = None;
+        self.org_line = None;
         self.instr_infos.clear();
         self.noreturn.clear();
         self.recursion.clear();
@@ -4717,13 +4293,7 @@ impl Assembler {
         // SET is evaluated again here in source order. Pass 1 left the last
         // value in the table; dropping it makes a use above the first SET
         // an undefined symbol instead of silently reading that last value.
-        for line in lines {
-            if let (Some(label), LineType::Directive { name, .. }) = (&line.label, &line.line_type)
-                && name == "set"
-            {
-                self.symbols.remove(label);
-            }
-        }
+        self.forget_set_symbols(lines);
 
         let mut errors: Vec<AsmError> = Vec::new();
         let mut previous: Option<usize> = None;
@@ -4748,7 +4318,7 @@ impl Assembler {
                 previous = Some(line.line_no);
             }
             if let Err(e) = self.pass2_line(line) {
-                errors.push(e);
+                errors.push(e.or_line(line.line_no));
                 if errors.len() >= self.max_errors {
                     errors.push(AsmError::with_line(
                         format!("too many errors ({}), giving up", self.max_errors),
@@ -4774,61 +4344,43 @@ impl Assembler {
         // it: a local label referenced on this line must resolve
         // against the global label above it, and the conditional
         // branches below skip the rest of the loop body.
-        if let Some(ref label) = line.label {
-            self.track_label_scope(label);
+        let active = self.is_conditional_active();
+        if active {
+            self.track_label_scope(line);
         }
 
         // Handle IF/ELSE/ENDIF always (manage conditional stack)
-        if let LineType::Directive { name, args } = &line.line_type {
-            match name.as_str() {
-                "ifc" | "ifnc" => {
-                    let arg = args.join(",");
-                    let result = self.is_conditional_active()
-                        && self.eval_conditional_later(name, &arg, line.line_no)?;
+        if let LineType::Directive { name, args } = &line.line_type
+            && is_conditional(name)
+        {
+            return match name.as_str() {
+                "else" => self.conditional_stack.flip(),
+                "endif" | "endc" => self.conditional_stack.pop(),
+                _ => {
+                    let result = active && self.eval_conditional_later(name, args, line.line_no)?;
                     self.conditional_stack.push(result, line.line_no);
-                    return Ok(());
+                    Ok(())
                 }
-                "if" | "ifeq" | "ifne" | "ifgt" | "iflt" | "ifge" | "ifle" | "ifdef" | "ifndef"
-                | "ifd" | "ifnd" => {
-                    let arg = args.first().map(|s| s.as_str()).unwrap_or("");
-                    let result = self.is_conditional_active()
-                        && self.eval_conditional_later(name, arg, line.line_no)?;
-                    self.conditional_stack.push(result, line.line_no);
-                    return Ok(());
-                }
-                "else" => {
-                    return self
-                        .conditional_stack
-                        .flip()
-                        .map_err(|e| AsmError::with_line(e, line.line_no));
-                }
-                "endif" | "endc" => {
-                    return self
-                        .conditional_stack
-                        .pop()
-                        .map_err(|e| AsmError::with_line(e, line.line_no));
-                }
-                _ => {}
             }
+            .map_err(|e| AsmError::with_line(e, line.line_no));
         }
 
         // Skip lines inside inactive conditional blocks
-        if !self.is_conditional_active() {
+        if !active {
             return Ok(());
-        }
-
-        // Handle label (already defined in pass 1, but update PC)
-        if let Some(ref label) = line.label {
-            let _ = self.symbols.resolve(label);
         }
 
         // Encode this line
         match &line.line_type {
-            LineType::Empty | LineType::Label => {}
+            LineType::Empty => {}
+            LineType::Label => {
+                self.odd_label = (!self.pc.is_multiple_of(2)).then_some(line.line_no);
+            }
 
             LineType::Directive { name, args } => {
+                self.odd_label = None;
                 self.encode_directive(name, args, line)?;
-                if name == "dc" {
+                if name == "dc" || name == "dcb" {
                     self.check_empty_operands(line)?;
                 }
             }
@@ -4838,6 +4390,13 @@ impl Assembler {
                 size,
                 operand_texts,
             } => {
+                if let Some(label) = self.odd_label.take() {
+                    self.errors.warning(
+                        "label at an odd address: the instruction after it is moved to an \
+                         even one (write the label on the instruction's line, or EVEN before it)",
+                        Some(label),
+                    );
+                }
                 let before = self.code.len();
                 self.encode_instruction_line(mnemonic, size.as_deref(), operand_texts, line)?;
                 // What follows an instruction without operands is comment
@@ -4993,26 +4552,48 @@ impl Assembler {
         if self.register_aliases.is_empty() {
             return text.to_string();
         }
+        let part_of_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
         let mut out = String::with_capacity(text.len());
-        let mut ident = String::new();
-        let flush = |ident: &mut String, out: &mut String, aliases: &HashMap<String, String>| {
-            if !ident.is_empty() {
-                match aliases.get(&ident.to_uppercase()) {
-                    Some(v) => out.push_str(v),
-                    None => out.push_str(ident),
+        let mut rest = text;
+        while let Some(first) = rest.chars().next() {
+            // Character constants are text, not names.
+            let quoted = matches!(first, '\'' | '"')
+                .then(|| rest[1..].find(first))
+                .flatten();
+            let end = match quoted {
+                Some(close) => close + 2,
+                None if part_of_name(first) => {
+                    rest.find(|c| !part_of_name(c)).unwrap_or(rest.len())
                 }
-                ident.clear();
-            }
-        };
-        for ch in text.chars() {
-            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
-                ident.push(ch);
-            } else {
-                flush(&mut ident, &mut out, &self.register_aliases);
-                out.push(ch);
+                None => first.len_utf8(),
+            };
+            let (word, after) = rest.split_at(end);
+            rest = after;
+            // An alias is found in any case, but a symbol spelled exactly
+            // like the operand comes first: `a` is not the alias `A`.
+            let alias = |name: &str| {
+                self.register_aliases.get(name).or_else(|| {
+                    (!self.symbols.contains(name))
+                        .then(|| self.alias_spelling.get(&name.to_uppercase()))
+                        .flatten()
+                        .and_then(|spelled| self.register_aliases.get(spelled))
+                })
+            };
+            // `count.w` as an index: the size does not belong to the name.
+            let sized = word
+                .rsplit_once('.')
+                .filter(|(_, size)| matches!(*size, "w" | "W" | "l" | "L"))
+                .and_then(|(name, size)| Some((alias(name)?, size)));
+            match (alias(word), sized) {
+                (Some(register), _) => out.push_str(register),
+                (None, Some((register, size))) => {
+                    out.push_str(register);
+                    out.push('.');
+                    out.push_str(size);
+                }
+                (None, None) => out.push_str(word),
             }
         }
-        flush(&mut ident, &mut out, &self.register_aliases);
         out
     }
 
@@ -5055,6 +4636,16 @@ impl Assembler {
         m68k_core::cpu_gate::check_mnemonic_cpu(&mnemonic.to_uppercase(), &self.cpu, self.fpu)
             .map_err(|msg| AsmError::with_line(msg, line.line_no))?;
 
+        let most = most_operands(mnemonic);
+        if operand_texts.len() > most
+            && (is_mnemonic(mnemonic) || is_coprocessor_mnemonic(mnemonic))
+        {
+            return Err(AsmError::with_line(
+                format!("{mnemonic} takes at most {most} operand(s)"),
+                line.line_no,
+            ));
+        }
+
         // Parse operands. A parse failure is kept rather than discarded:
         // by pass 2 every symbol is known, so an operand that still fails
         // to parse is a real error — usually an undefined symbol. Reporting
@@ -5075,13 +4666,20 @@ impl Assembler {
         let mut src = operand_texts.first().and_then(|t| parse_operand(t));
         let mut dst = operand_texts.get(1).and_then(|t| parse_operand(t));
         for (text, slot) in operand_texts.iter().zip([&mut src, &mut dst]) {
+            check_operand_kind(mnemonic, text, slot.as_ref())
+                .map_err(|msg| AsmError::with_line(msg, line.line_no))?;
+            if let Some(Operand::Immediate(value)) = slot
+                && text.trim_start().starts_with('#')
+            {
+                *value = sign_extended(*value, mnemonic, size);
+            }
             if let Some(op) = fpu_immediate(mnemonic, size, text, &self.symbols, pc) {
                 *slot = Some(op.map_err(|e| AsmError::with_line(e.message, line.line_no))?);
             }
         }
 
         if let Some(size) = size {
-            check_size_suffix(mnemonic, size, dst.as_ref())
+            check_size_suffix(mnemonic, size, operand_texts, src.as_ref(), dst.as_ref())
                 .map_err(|msg| AsmError::with_line(msg, line.line_no))?;
         }
 
@@ -5416,7 +5014,8 @@ impl Assembler {
             }
             _ => {
                 let (dst_text, kfactor) =
-                    split_kfactor_suffix(&operand_texts[1]).map_err(AsmError::new)?;
+                    split_kfactor_suffix(&operand_texts[1], &self.symbols, pc)
+                        .map_err(AsmError::new)?;
                 let s = parse(&operand_texts[0])?;
                 let d = parse(dst_text)?;
                 crate::enc_fpu::enc_fmove(&s, &d, size, Some(kfactor), pc + 6, cpu)
@@ -5601,6 +5200,16 @@ impl Assembler {
             ));
         }
 
+        if size_hint == BranchSize::Word && !(-32768..=32767).contains(&disp) {
+            return Err(AsmError::with_line(
+                format!(
+                    "{mnemonic} displacement {disp} is out of range (-32768..32767); \
+                     the 32-bit form needs a 68020 or later"
+                ),
+                line.line_no,
+            ));
+        }
+
         let words = match mnemonic {
             _ if size_hint == BranchSize::Long => {
                 crate::enc_flow::enc_branch_long(mnemonic, disp, &self.cpu)
@@ -5757,8 +5366,9 @@ impl Assembler {
                 if let Some(arg) = args.first() {
                     let addr = evaluate_expr_str(arg, &self.symbols, self.pc)
                         .map_err(|e| AsmError::with_line(e.message, line.line_no))?;
-                    self.pc = addr as u32;
+                    self.pc = crate::directives::address32(addr, line.line_no)?;
                     self.sections.set_current_pc(self.pc);
+                    self.org_line.get_or_insert(line.line_no);
                 }
                 Ok(())
             }
@@ -5862,15 +5472,13 @@ impl Assembler {
             "warning" => {
                 let msg =
                     crate::directives::strip_quotes(args.first().map(|s| s.as_str()).unwrap_or(""));
-                self.errors
-                    .warning(format!("WARNING: {}", msg), Some(line.line_no));
+                self.warn_once(format!("WARNING: {}", msg), line.line_no);
                 Ok(())
             }
             "error" => {
                 let msg =
                     crate::directives::strip_quotes(args.first().map(|s| s.as_str()).unwrap_or(""));
-                self.errors
-                    .error(format!("ERROR: {}", msg), Some(line.line_no));
+                self.error_once(format!("ERROR: {}", msg), line.line_no);
                 Ok(())
             }
             "rs" => {
@@ -5878,12 +5486,12 @@ impl Assembler {
                 let (element_size, count) = self.parse_rs_operands(args, line.line_no)?;
                 if let Some(lbl) = &line.label {
                     self.symbols
-                        .force_set(lbl, self.rs_counter, Some(line.line_no));
+                        .set_constant(lbl, self.rs_counter, Some(line.line_no));
                 }
                 let total = element_size
                     .checked_mul(count)
                     .ok_or_else(|| AsmError::with_line("RS size too large", line.line_no))?;
-                self.rs_counter = self.rs_counter.wrapping_add(total);
+                self.rs_counter += i64::from(total);
                 Ok(())
             }
             "rsreset" => {
@@ -5892,7 +5500,7 @@ impl Assembler {
             }
             "rsset" => {
                 if let Some(arg) = args.first() {
-                    self.rs_counter = evaluate_expr_str(arg, &self.symbols, self.pc)? as u32;
+                    self.rs_counter = evaluate_expr_str(arg, &self.symbols, self.pc)?;
                 }
                 Ok(())
             }
@@ -5947,8 +5555,8 @@ impl Assembler {
             "print" | "printt" => {
                 let msg =
                     crate::directives::strip_quotes(args.first().map(|s| s.as_str()).unwrap_or(""));
-                if !msg.is_empty() {
-                    println!("{}", msg);
+                if !msg.is_empty() && !self.quiet {
+                    eprintln!("{}", msg);
                 }
                 Ok(())
             }
@@ -5956,7 +5564,9 @@ impl Assembler {
                 if let Some(arg) = args.first() {
                     let val = evaluate_expr_str(arg, &self.symbols, self.pc)
                         .map_err(|e| AsmError::with_line(e.message, line.line_no))?;
-                    println!("{} = {}", arg.trim(), val);
+                    if !self.quiet {
+                        eprintln!("{} = {}", arg.trim(), val);
+                    }
                 }
                 Ok(())
             }
@@ -6006,7 +5616,8 @@ impl Assembler {
             }
             "offset" => {
                 if let Some(arg) = args.first() {
-                    let addr = evaluate_expr_str(arg, &self.symbols, self.pc)? as u32;
+                    let addr = evaluate_expr_str(arg, &self.symbols, self.pc)?;
+                    let addr = crate::directives::address32(addr, line.line_no)?;
                     self.pc = addr;
                     self.sections.set_current_pc(self.pc);
                 }
@@ -6221,10 +5832,13 @@ impl Assembler {
         if total_bytes > 0 {
             self.image_start.get_or_insert(self.pc);
         }
-        self.pc = self
-            .pc
+        let from = self.pc;
+        self.pc = from
             .checked_add(total_bytes)
             .ok_or_else(|| AsmError::with_line("DS runs past the end of memory", line.line_no))?;
+        if total_bytes > 0 {
+            self.sections.note_reserved(from, self.pc);
+        }
         self.sections.set_current_pc(self.pc);
 
         Ok(())
@@ -6261,6 +5875,19 @@ impl Assembler {
                 ));
             }
         };
+        let bits = element_size * 8;
+        // As for DC: a 32-bit value with the top bit set may be a negative
+        // one written in hexadecimal.
+        let value = match value {
+            0xFFFF_8000..=0xFFFF_FFFF if bits < 32 => value - (1 << 32),
+            _ => value,
+        };
+        if value < -(1i64 << (bits - 1)) || value > (1i64 << bits) - 1 {
+            return Err(AsmError::with_line(
+                format!("DCB.{size_suffix} value {value} is out of range"),
+                line.line_no,
+            ));
+        }
         self.warn_if_odd(
             &format!("DCB.{}", size_suffix.to_ascii_uppercase()),
             element_size,
@@ -6305,22 +5932,16 @@ impl Assembler {
             _ => unreachable!(),
         }
 
-        let start_pc = self.pc;
+        let total_bytes = element_size * count;
         self.push_instruction(AssembledInstruction {
             cpu: None,
-            pc: start_pc,
+            pc: self.pc,
             words,
             line_no: Some(line.line_no),
             source: Some(line.raw.clone()),
-            byte_len: None,
+            byte_len: Some(total_bytes as usize),
         });
-
-        let total_bytes = element_size * count;
-        self.pc += if total_bytes.is_multiple_of(2) {
-            total_bytes
-        } else {
-            total_bytes + 1
-        };
+        self.pc += total_bytes;
 
         Ok(())
     }
@@ -6366,45 +5987,152 @@ fn is_pc_relaxable(mnemonic: &str) -> bool {
 /// Reject a size suffix the instruction does not have. The encoders
 /// below ignored or coerced it: `movem.b` assembled as `movem.w`,
 /// `ext.b` as `ext.w`, `bset.l #1,(a0)` as the byte form.
-fn check_size_suffix(mnemonic: &str, size: &str, dst: Option<&Operand>) -> Result<(), String> {
+/// The most operands an instruction has. Text after one without operands
+/// is a comment.
+fn most_operands(mnemonic: &str) -> usize {
+    let m = mnemonic.to_ascii_lowercase();
+    match m.as_str() {
+        "nop" | "rts" | "rte" | "rtr" | "reset" | "trapv" | "illegal" | "pflusha" | "fnop"
+        | "halt" | "pulse" => usize::MAX,
+        "ptestr" | "ptestw" => 4,
+        "cas" | "cas2" | "pack" | "unpk" | "pflush" | "pflushs" => 3,
+        "clr" | "neg" | "negx" | "not" | "tst" | "jmp" | "jsr" | "pea" | "ext" | "extb"
+        | "swap" | "nbcd" | "tas" | "unlk" | "rtd" | "stop" | "lpstop" | "trap" | "bkpt"
+        | "rtm" | "fsave" | "frestore" | "psave" | "prestore" | "pflushr" | "pflushn" | "plpar"
+        | "plpaw" | "cinva" | "cpusha" => 1,
+        "fsincos" => 2,
+        _ if is_dbcc_mnemonic(&m) => 2,
+        _ if is_branch_mnemonic(&m) => 1,
+        _ => {
+            let condition = |prefix: &str| {
+                m.strip_prefix(prefix)
+                    .is_some_and(|cc| crate::encoder::is_condition(prefix, cc))
+            };
+            if let Some((kind, _)) = m68k_core::opcodes::pmmu_conditional(&m.to_uppercase()) {
+                return match kind {
+                    m68k_core::opcodes::PmmuCond::DecrementBranch => 2,
+                    _ => 1,
+                };
+            }
+            let one = ["s", "trap", "fb", "fs", "ftrap"];
+            if one.into_iter().any(condition) { 1 } else { 2 }
+        }
+    }
+}
+
+/// Register lists and control registers parse as the number they are encoded
+/// as. Only the instructions made for them may take one, and a branch goes to
+/// an address, not to an immediate.
+fn check_operand_kind(mnemonic: &str, text: &str, operand: Option<&Operand>) -> Result<(), String> {
+    let text = text.trim();
+    let Some(Operand::Immediate(_)) = operand else {
+        return Ok(());
+    };
+    let m = mnemonic.to_ascii_lowercase();
+    if text.starts_with('#') {
+        return match is_branch_mnemonic(&m) {
+            true => Err(format!("{m} takes a label or address, not {text}")),
+            false => Ok(()),
+        };
+    }
+    let (what, allowed) = if parse_fp_reg_list(text).is_some() {
+        ("the FPU register list", m == "fmovem")
+    } else if parse_movem_reg_list(text).is_some() {
+        ("the register list", m == "movem")
+    } else {
+        // The MMU instructions tell their registers apart by name.
+        (
+            "the control register",
+            m == "movec" || (m.starts_with('p') && m != "pea"),
+        )
+    };
+    match allowed {
+        true => Ok(()),
+        false => Err(format!("{m} does not take {what} {text}")),
+    }
+}
+
+/// The sizes `PMOVE` has for an MMU register: its width.
+fn mmu_register_sizes(register: &str) -> Option<&'static [&'static str]> {
+    Some(match register {
+        "tc" | "tt0" | "tt1" => &["l"],
+        "crp" | "srp" | "drp" => &["d", "q"],
+        "cal" | "val" | "scc" => &["b"],
+        "ac" | "psr" | "pcsr" | "mmusr" => &["w"],
+        _ if register.starts_with("bad") || register.starts_with("bac") => &["w"],
+        _ => return None,
+    })
+}
+
+/// Refuse a size the instruction does not have. An encoder ignores what it
+/// has no use for, which hid typing errors.
+fn check_size_suffix(
+    mnemonic: &str,
+    size: &str,
+    texts: &[String],
+    src: Option<&Operand>,
+    dst: Option<&Operand>,
+) -> Result<(), String> {
+    use Operand::{FpCtrlList, FpReg, Special};
     let m = mnemonic.to_ascii_lowercase();
     let size = size.to_ascii_lowercase();
-    let is_scc = m.strip_prefix('s').is_some_and(|cc| {
-        matches!(
-            cc,
-            "t" | "f"
-                | "hi"
-                | "ls"
-                | "cc"
-                | "cs"
-                | "hs"
-                | "lo"
-                | "ne"
-                | "eq"
-                | "vc"
-                | "vs"
-                | "pl"
-                | "mi"
-                | "ge"
-                | "lt"
-                | "gt"
-                | "le"
-        )
+    let either = |f: &dyn Fn(&Operand) -> bool| src.is_some_and(f) || dst.is_some_and(f);
+    let special = |name: &str| either(&|o| matches!(o, Special(s) if s.eq_ignore_ascii_case(name)));
+    let is_control = either(&|o| {
+        matches!(o, FpCtrlList(_))
+            || matches!(o, Special(s) if s.to_ascii_lowercase().starts_with("fp"))
     });
+    let condition = |prefix: &str| {
+        m.strip_prefix(prefix)
+            .is_some_and(|cc| crate::encoder::is_condition(prefix, cc))
+    };
     let allowed: &[&str] = match m.as_str() {
         "movem" | "adda" | "suba" | "cmpa" | "movea" | "ext" => &["w", "l"],
-        "extb" | "moveq" | "lea" | "pea" | "exg" => &["l"],
-        "tas" | "nbcd" => &["b"],
-        "swap" => &["w"],
+        "extb" | "moveq" | "lea" | "pea" | "exg" | "movec" | "divul" | "divsl" => &["l"],
+        "tas" | "nbcd" | "abcd" | "sbcd" => &["b"],
+        "swap" | "lpstop" => &["w"],
         // Bit operations are long on a data register and byte in memory.
         "bset" | "bclr" | "bchg" | "btst" => match dst {
             Some(Operand::DataReg(_)) => &["l"],
             _ => &["b"],
         },
-        _ if is_scc => &["b"],
+        "move" if special("usp") => &["l"],
+        "move" if special("sr") || special("ccr") => &["w"],
+        "andi" | "ori" | "eori" if special("ccr") => &["b"],
+        "andi" | "ori" | "eori" if special("sr") => &["w"],
+        // To an address register these are ADDA, SUBA and CMPA.
+        "add" | "sub" | "cmp" if matches!(dst, Some(Operand::AddrReg(_))) => &["w", "l"],
+        "fmovem" if is_control => &["l"],
+        "fmovem" => &["x", "l"],
+        "fmove" if is_control => &["l"],
+        "fmovecr" => &["x"],
+        "fsincos" if matches!(src, Some(FpReg(_))) => &["x"],
+        _ if m.starts_with("fdb") => &["w"],
+        _ if m.starts_with("ftrap") => &["w", "l"],
+        _ if m.starts_with("fb") => &["w", "l"],
+        _ if m.starts_with("fs")
+            && crate::encoder::fpu_cc(&m[2..].to_ascii_uppercase()).is_some() =>
+        {
+            &["b"]
+        }
+        // Registers hold extended values only.
+        _ if m.starts_with('f')
+            && matches!(src, Some(FpReg(_)))
+            && (texts.len() < 2 || matches!(dst, Some(FpReg(_)))) =>
+        {
+            &["x"]
+        }
+        _ if m.starts_with('f') => &["b", "w", "l", "s", "d", "x", "p"],
+        "pmove" | "pmovefd" => texts
+            .iter()
+            .find_map(|t| mmu_register_sizes(&t.trim().to_ascii_lowercase()))
+            .unwrap_or(&["b", "w", "l", "d", "q"]),
+        _ if condition("s") => &["b"],
         _ if is_branch_mnemonic(&m) && is_dbcc_mnemonic(&m) => &["w"],
-        _ if is_branch_mnemonic(&m) => &["s", "b", "w", "l"],
-        _ => return Ok(()),
+        // `s` and `l` on JMP and JSR name the size of the address. The
+        // other instructions of the last line have no size, but a harmless
+        // one is in use.
+        _ => &["s", "b", "w", "l"],
     };
     if allowed.contains(&size.as_str()) {
         Ok(())
@@ -6581,7 +6309,9 @@ fn fpu_immediate(
 ) -> Option<Result<Operand, AsmError>> {
     let size = size?.to_ascii_lowercase();
     fpu_immediate_words(&size)?;
-    if !mnemonic.to_ascii_lowercase().starts_with('f') {
+    let m = mnemonic.to_ascii_lowercase();
+    // FMOVECR's `#` is an offset into the constant ROM.
+    if !m.starts_with('f') || m == "fmovecr" {
         return None;
     }
     let body = text.trim().strip_prefix('#')?.trim();
@@ -6852,8 +6582,32 @@ fn packed_decimal_words(text: &str, line_no: usize) -> Result<Vec<u16>, AsmError
     let effective_point = point_pos - leading_zeros as i32;
     digits.drain(0..leading_zeros.min(digits.len().saturating_sub(1)));
 
+    // More digits than the format holds are rounded, a tie to even.
+    let mut carried = 0;
+    if digits.len() > 17 {
+        let rest = digits.split_off(17);
+        let above_half = rest[0] > 5 || (rest[0] == 5 && rest[1..].iter().any(|&d| d != 0));
+        if above_half || (rest[0] == 5 && digits[16] % 2 == 1) {
+            match digits.iter().rposition(|&d| d != 9) {
+                Some(last) => {
+                    digits[last] += 1;
+                    digits[last + 1..].fill(0);
+                }
+                None => {
+                    digits.fill(0);
+                    digits[0] = 1;
+                    carried = 1;
+                }
+            }
+        }
+    }
+
     let is_zero = digits.iter().all(|&d| d == 0);
-    let normalized_exp = if is_zero { 0 } else { effective_point - 1 };
+    let normalized_exp = if is_zero {
+        0
+    } else {
+        effective_point - 1 + carried
+    };
     let total_exp = explicit_exp + normalized_exp;
     let exp_sign = u16::from(total_exp < 0);
     let exp_mag = total_exp.unsigned_abs();
@@ -6864,7 +6618,6 @@ fn packed_decimal_words(text: &str, line_no: usize) -> Result<Vec<u16>, AsmError
         ));
     }
 
-    digits.truncate(17);
     digits.resize(17, 0);
 
     let bcd_exp = ((exp_mag / 100) % 10) << 8 | ((exp_mag / 10) % 10) << 4 | (exp_mag % 10);
@@ -10546,12 +10299,14 @@ later: DC.W 0
 
     #[test]
     fn test_source_memory_indirect_base_suppressed() {
-        // No An/PC in the brackets: base register suppressed, index-only
-        // (preindexed - the index is inside the brackets, so is_postindexed
-        // is false regardless of the trailing ",D2"). bd_code=1 (null
-        // displacement, not 0/reserved) since there's no base displacement.
-        let bytes = assemble_source_with_cpu("    MOVE.L ([D1.W*2],D2),D3\n", "68020");
-        assert_eq!(bytes, vec![0x26, 0x30, 0x21, 0x91]);
+        // No An/PC in the brackets: base register suppressed, index only.
+        // bd_code=1 (null displacement) since there is no displacement.
+        let bytes = assemble_source_with_cpu("    MOVE.L ([D1.W*2]),D3\n", "68020");
+        assert_eq!(bytes, vec![0x26, 0x30, 0x13, 0x91]);
+        // There is one index register, so a second one has no encoding.
+        let mut asm = Assembler::new(0);
+        asm.set_cpu("68020");
+        assert!(asm.assemble("    MOVE.L ([D1.W*2],D2),D3\n").is_err());
     }
 
     #[test]

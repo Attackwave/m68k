@@ -95,16 +95,6 @@ pub(crate) fn cpu_after(line: &ParsedSourceLine, cpu: MinCpu) -> MinCpu {
     }
 }
 
-/// Whether 68881/68882 instructions are accepted at the end of `line`
-/// whatever the CPU, `fpu` being the state before it.
-pub(crate) fn fpu_after(line: &ParsedSourceLine, fpu: bool) -> bool {
-    if line.mnemonic.eq_ignore_ascii_case("fpu") {
-        line.operands.first().is_none_or(|a| a.trim() != "0")
-    } else {
-        fpu
-    }
-}
-
 /// The CPU model in force on line `line_idx`.
 pub(crate) fn cpu_at(doc: &Document, line_idx: usize, cpu: MinCpu) -> MinCpu {
     doc.parsed_lines

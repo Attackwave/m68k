@@ -356,7 +356,9 @@ pub fn enc_mmu_single_reg(
 /// Encode LPSTOP #data (68060).
 pub fn enc_lpstop(val: i64, cpu: &str) -> Result<Vec<u16>, AsmError> {
     check_cpu(cpu, "68060")?;
-    Ok(vec![0xF800, 0x01C0, (val as u16)])
+    let mut words = vec![0xF800, 0x01C0];
+    words.extend(crate::enc_flow::immediate_words(val, "w")?);
+    Ok(words)
 }
 
 /// Encode a 68040 cache-invalidate/push instruction: `CINVL/P/A` or
@@ -379,7 +381,7 @@ pub fn enc_lpstop(val: i64, cpu: &str) -> Result<Vec<u16>, AsmError> {
 /// replaced outright rather than patched.
 fn enc_cache_op(push: bool, unit: u16, cache: i64, reg: u16, cpu: &str) -> Result<u16, AsmError> {
     check_cpu(cpu, "68040")?;
-    let scope = (cache as u16) & 0x3;
+    let scope = crate::enc_flow::field(cache, 0..=3, "cache selection")?;
     let push_bit: u16 = if push { 1 } else { 0 };
     Ok(0xF400 | (scope << 6) | (push_bit << 5) | (unit << 3) | reg)
 }
@@ -486,12 +488,18 @@ pub fn enc_pscc(cc: u16, dst: &Operand, ext_pc: u32, cpu: &str) -> Result<Vec<u1
 }
 
 /// Encode `PTRAPcc`, `PTRAPcc.W #data` or `PTRAPcc.L #data` (68851).
-pub fn enc_ptrapcc(cc: u16, imm: Option<(i64, &str)>) -> Vec<u16> {
-    match imm {
-        None => vec![0xF07C, cc],
-        Some((val, "l")) => vec![0xF07B, cc, (val >> 16) as u16, val as u16],
-        Some((val, _)) => vec![0xF07A, cc, val as u16],
-    }
+pub fn enc_ptrapcc(cc: u16, imm: Option<(i64, &str)>) -> Result<Vec<u16>, AsmError> {
+    let Some((value, size)) = imm else {
+        return Ok(vec![0xF07C, cc]);
+    };
+    let (op, size) = if size == "l" {
+        (0xF07B, "l")
+    } else {
+        (0xF07A, "w")
+    };
+    let mut words = vec![op, cc];
+    words.extend(crate::enc_flow::immediate_words(value, size)?);
+    Ok(words)
 }
 
 /// Encode `PSAVE <ea>` (68851): save MMU internal state.

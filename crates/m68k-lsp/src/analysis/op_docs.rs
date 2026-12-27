@@ -177,7 +177,7 @@ pub fn lookup_opcode(mnemonic: &str) -> Option<OpcodeDoc> {
             valid_sizes: &[".B"],
             min_cpu: MinCpu::Mc68000,
             ccr: CcrFlags::none(),
-            base_cycles: "4 (Dn, true) / 6 (Dn, false) / 8+ (ea)",
+            base_cycles: "6 (Dn, true) / 4 (Dn, false) / 8+ (ea)",
         });
     }
 

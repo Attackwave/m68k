@@ -51,6 +51,8 @@ pub struct DirEntry {
 pub struct AmigaFs<'a> {
     reader: &'a mut dyn FloppyImageReader,
     pub kind: FsKind,
+    /// International Mode: accented letters fold in names.
+    intl: bool,
     root_block: u32,
     sectors_per_track: u32,
 }
@@ -77,19 +79,54 @@ fn read_i32(block: &[u8], offset: usize) -> i32 {
 /// wrong bucket (roughly a 30% hit rate against Workbench disks, i.e. no
 /// better than chance).
 ///
-/// Case folding is plain ASCII only. That is correct for standard OFS/FFS
-/// volumes (`DOS\0`..`DOS\3`); International-Mode volumes (`DOS\2`/`DOS\3`)
-/// additionally fold accented Latin-1 characters, which this does not
-/// implement. Verified against all eight Workbench 1.3/3.1 disks walked
-/// recursively: 1116/1116 entries, accented names included, land in the
-/// bucket this function computes.
-fn amiga_hash(name: &[u8]) -> u32 {
+/// `intl` selects the case folding of the International-Mode volumes
+/// (`DOS\2` and up), which folds accented Latin-1 letters too; `DOS\0` and
+/// `DOS\1` fold ASCII only. Verified against all eight Workbench 1.3/3.1
+/// disks walked recursively: 1116/1116 entries land in the bucket this
+/// function computes.
+pub(crate) fn amiga_hash(name: &[u8], intl: bool) -> u32 {
     let mut hash: u32 = name.len() as u32;
     for &b in name {
-        let c = b.to_ascii_uppercase();
+        let c = fold_case(b, intl);
         hash = (hash.wrapping_mul(13).wrapping_add(c as u32)) & 0x7FF;
     }
     hash % HASH_TABLE_SIZE as u32
+}
+
+/// Upper case of a file name byte, by the rule of the volume's mode.
+fn fold_case(b: u8, intl: bool) -> u8 {
+    match b {
+        0xE0..=0xFE if intl && b != 0xF7 => b - 0x20,
+        _ => b.to_ascii_uppercase(),
+    }
+}
+
+/// Whether two names are the same file on a volume of that mode.
+pub(crate) fn same_name(a: &str, b: &str, intl: bool) -> bool {
+    let fold = |s: &str| -> Option<Vec<u8>> {
+        let bytes = to_latin1(s).ok()?;
+        Some(bytes.iter().map(|&b| fold_case(b, intl)).collect())
+    };
+    fold(a).is_some_and(|a| fold(b) == Some(a))
+}
+
+/// AmigaDOS strings are ISO 8859-1, whose codes are the first 256 of
+/// Unicode.
+pub(crate) fn from_latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| b as char).collect()
+}
+
+/// The bytes `s` has on an AmigaDOS volume.
+pub(crate) fn to_latin1(s: &str) -> Result<Vec<u8>, FloppyError> {
+    s.chars()
+        .map(|c| {
+            u8::try_from(u32::from(c)).map_err(|_| {
+                FloppyError::new(format!(
+                    "{s:?}: {c:?} does not exist in the Amiga's Latin-1"
+                ))
+            })
+        })
+        .collect()
 }
 
 /// Test-only accessor for `amiga_hash`, so `adf_writer`'s cross-module
@@ -97,14 +134,14 @@ fn amiga_hash(name: &[u8]) -> u32 {
 /// table using the exact same hash the reader side will look it up with.
 #[cfg(test)]
 pub(crate) fn amiga_hash_for_test(name: &[u8]) -> u32 {
-    amiga_hash(name)
+    amiga_hash(name, false)
 }
 
 /// Read a BCPL string (1 length-prefix byte + up to `max_len` chars) at
 /// `offset` in `block`.
 fn read_bcpl_string(block: &[u8], offset: usize, max_len: usize) -> String {
     let len = (block[offset] as usize).min(max_len);
-    String::from_utf8_lossy(&block[offset + 1..offset + 1 + len]).into_owned()
+    from_latin1(&block[offset + 1..offset + 1 + len])
 }
 
 impl<'a> AmigaFs<'a> {
@@ -147,6 +184,7 @@ impl<'a> AmigaFs<'a> {
         let mut fs = Self {
             reader,
             kind,
+            intl: flags >= 2,
             root_block,
             sectors_per_track,
         };
@@ -254,20 +292,16 @@ impl<'a> AmigaFs<'a> {
     /// AmigaDOS itself does and costs only the blocks in that one chain.
     /// If the name isn't there, falls back to scanning every bucket.
     ///
-    /// The fallback is not redundant: International-Mode volumes fold
-    /// accented characters differently from the plain-ASCII rule in
-    /// [`amiga_hash`], so such a name can legitimately live in a bucket we
-    /// don't compute. Without the fallback those files are invisible to
-    /// `--extract` while `--list` (which walks every bucket) still shows
-    /// them — the exact mismatch that made extraction fail across all
-    /// eight Workbench disks before the hash mask was corrected.
+    /// The fallback finds an entry linked into the wrong bucket by another
+    /// tool, which `--list` (it walks every bucket) shows too.
     pub fn find_entry(
         &mut self,
         dir_block: u32,
         name: &str,
     ) -> Result<Option<DirEntry>, FloppyError> {
         let block = self.read_block(dir_block)?;
-        let idx = amiga_hash(name.as_bytes()) as usize;
+        let intl = self.intl;
+        let idx = amiga_hash(&to_latin1(name)?, intl) as usize;
         let mut current = read_u32(&block, 0x018 + idx * 4);
         // Bounded for the same reason as in `list_dir`: a corrupt image
         // can make this chain cyclic.
@@ -276,7 +310,7 @@ impl<'a> AmigaFs<'a> {
         while current != 0 {
             let header = self.read_block(current)?;
             if let Some(entry) = Self::dir_entry_from_header(&header, current)?
-                && entry.name.eq_ignore_ascii_case(name)
+                && same_name(&entry.name, name, intl)
             {
                 return Ok(Some(entry));
             }
@@ -290,7 +324,7 @@ impl<'a> AmigaFs<'a> {
         Ok(self
             .list_dir(dir_block)?
             .into_iter()
-            .find(|e| e.name.eq_ignore_ascii_case(name)))
+            .find(|e| same_name(&e.name, name, intl)))
     }
 
     /// Resolve a slash-separated path such as `Libs/diskfont.library`
@@ -512,7 +546,7 @@ mod tests {
             (&b"WBStartup.info"[..], 4),
         ] {
             assert_eq!(
-                amiga_hash(name),
+                amiga_hash(name, false),
                 bucket,
                 "hash mismatch for {:?}",
                 String::from_utf8_lossy(name)
@@ -521,9 +555,9 @@ mod tests {
 
         // Case-insensitivity: same name differing only in case must hash
         // identically (required for AmigaDOS case-insensitive lookup).
-        assert_eq!(amiga_hash(b"TEST"), amiga_hash(b"test"));
-        assert_eq!(amiga_hash(b"TeSt"), amiga_hash(b"test"));
-        assert!(amiga_hash(b"test") < HASH_TABLE_SIZE as u32);
+        assert_eq!(amiga_hash(b"TEST", false), amiga_hash(b"test", false));
+        assert_eq!(amiga_hash(b"TeSt", false), amiga_hash(b"test", false));
+        assert!(amiga_hash(b"test", false) < HASH_TABLE_SIZE as u32);
     }
 
     #[test]

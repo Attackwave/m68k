@@ -19,7 +19,7 @@ use m68k_core::operands::{BitfieldSpec, MemoryIndirectOperand, Operand};
 use super::expr::{Expr, Linear};
 use super::parse::{Class, FileModel, Insn, Item, Op, SectionModel};
 use super::{GasError, GasImage, GasSection, GasSymbol, MAX_IMAGE};
-use crate::encoder::encode_instruction;
+use crate::encoder::{encode_instruction, sign_extended};
 
 /// How far the probe encoding moves the image when no alignment is
 /// coarser than 4 KiB: a multiple of it that changes both words of a
@@ -766,15 +766,24 @@ impl Linker {
             let size = usize::from(size);
             let mut unique: Vec<Vec<u8>> = Vec::new();
             let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+            // The alignment each string needs: that of its input offset.
+            let mut aligns: Vec<usize> = Vec::new();
             let mut per_sec: Vec<(usize, Strings)> = Vec::new();
             for &si in &members {
-                let mut bytes = Vec::new();
+                let mut bytes: Vec<u8> = Vec::new();
+                let mut padding: HashMap<usize, usize> = HashMap::new();
                 for (ii, (item, line)) in self.secs[si].model.items.iter().enumerate() {
                     match item {
                         Item::Label(_) => {}
+                        Item::Align { .. } => {
+                            let end = bytes.len() + self.secs[si].sizes[ii] as usize;
+                            if end > bytes.len() {
+                                padding.insert(bytes.len(), end);
+                                bytes.resize(end, 0);
+                            }
+                        }
                         Item::Bytes(b) => bytes.extend_from_slice(b),
                         Item::Zero(n) => bytes.resize(bytes.len() + *n as usize, 0),
-                        Item::Align { .. } if self.secs[si].sizes[ii] == 0 => {}
                         _ => {
                             let (file, line) = (self.secs[si].file, *line);
                             self.error(
@@ -786,7 +795,7 @@ impl Linker {
                         }
                     }
                 }
-                if bytes.len() % size != 0
+                if !bytes.len().is_multiple_of(size)
                     || bytes
                         .rchunks(size)
                         .next()
@@ -805,15 +814,28 @@ impl Linker {
                 }
                 let mut strings = Vec::new();
                 let mut start = 0usize;
+                let align = self.secs[si].model.align as usize;
                 for (k, c) in bytes.chunks_exact(size).enumerate() {
-                    if c.iter().all(|&b| b == 0) {
-                        let i = k * size;
+                    let i = k * size;
+                    // Padding between two strings belongs to neither.
+                    if i == start
+                        && let Some(&end) = padding.get(&i)
+                    {
+                        start = end;
+                    }
+                    if i >= start && c.iter().all(|&b| b == 0) {
                         let s = bytes[start..i].to_vec();
                         let n = unique.len();
                         let e = *index.entry(s.clone()).or_insert_with(|| {
                             unique.push(s);
+                            aligns.push(size);
                             n
                         });
+                        let needs = match start {
+                            0 => align,
+                            _ => align.min(1 << start.trailing_zeros()),
+                        };
+                        aligns[e] = aligns[e].max(needs);
                         strings.push((start as u32, (i + size - start) as u32, e));
                         start = i + size;
                     }
@@ -829,8 +851,12 @@ impl Linker {
             if let Some((&last, rest)) = order.split_last() {
                 let mut e = last;
                 for &c in rest.iter().rev() {
-                    if unique[c].len() < unique[e].len() && unique[e].ends_with(&unique[c]) {
+                    if unique[c].len() < unique[e].len()
+                        && unique[e].ends_with(&unique[c])
+                        && (unique[e].len() - unique[c].len()).is_multiple_of(aligns[c])
+                    {
                         inside[c] = Some(e);
+                        aligns[e] = aligns[e].max(aligns[c]);
                     } else {
                         e = c;
                     }
@@ -840,6 +866,7 @@ impl Linker {
             let mut block = Vec::new();
             for (i, s) in unique.iter().enumerate() {
                 if inside[i].is_none() {
+                    block.resize(block.len().next_multiple_of(aligns[i]), 0);
                     pos[i] = block.len() as u32;
                     block.extend_from_slice(s);
                     block.resize(block.len() + size, 0);
@@ -1388,7 +1415,8 @@ impl Linker {
                             raw
                         }))
                     } else {
-                        Operand::Immediate(v)
+                        let size = size.map(String::from);
+                        Operand::Immediate(sign_extended(v, &mnemonic, size.as_deref()))
                     }
                 }
             };
@@ -1436,9 +1464,12 @@ impl Linker {
         if size == Some('b')
             && let Some(Operand::Immediate(v)) = ops.first()
             && (-128..0).contains(v)
-            && words.len() > 1
         {
-            words[1] = *v as u16;
+            // An FPU instruction has its command word in between.
+            let at = if mnemonic.starts_with('F') { 2 } else { 1 };
+            if let Some(word) = words.get_mut(at) {
+                *word = *v as u16;
+            }
         }
         // `muls.l <ea>,%dn` (32-bit product): the CPU ignores the Dh field
         // of the extension word; GNU as leaves it 0 where the Motorola

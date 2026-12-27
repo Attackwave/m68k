@@ -13,6 +13,8 @@ pub struct WorkspaceIndex {
     pub documents: HashMap<PathBuf, Document>,
     /// Search directories for `INCLUDE` files.
     pub include_dirs: Vec<PathBuf>,
+    /// The folder the editor has open.
+    pub root: Option<PathBuf>,
 }
 
 impl WorkspaceIndex {
@@ -82,11 +84,11 @@ impl WorkspaceIndex {
                 range: Range {
                     start: Position {
                         line: sym.line_idx as u32,
-                        character: sym.character as u32,
+                        character: sym.columns.0,
                     },
                     end: Position {
                         line: sym.line_idx as u32,
-                        character: (sym.character + sym.name.len()) as u32,
+                        character: sym.columns.1,
                     },
                 },
             });
@@ -110,11 +112,11 @@ impl WorkspaceIndex {
                     range: Range {
                         start: Position {
                             line: sym.line_idx as u32,
-                            character: sym.character as u32,
+                            character: sym.columns.0,
                         },
                         end: Position {
                             line: sym.line_idx as u32,
-                            character: (sym.character + sym.name.len()) as u32,
+                            character: sym.columns.1,
                         },
                     },
                 });
@@ -131,11 +133,11 @@ impl WorkspaceIndex {
                     range: Range {
                         start: Position {
                             line: sym.line_idx as u32,
-                            character: sym.character as u32,
+                            character: sym.columns.0,
                         },
                         end: Position {
                             line: sym.line_idx as u32,
-                            character: (sym.character + sym.name.len()) as u32,
+                            character: sym.columns.1,
                         },
                     },
                 });

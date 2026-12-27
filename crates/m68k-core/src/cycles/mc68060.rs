@@ -205,6 +205,7 @@ pub(super) fn timing(i: &Insn) -> Option<Timing> {
         "stop" => fixed(8),
         "lpstop" => fixed(15),
         "reset" => fixed(520),
+        "trap" | "illegal" => fixed(19),
         "trapv" => no_trap(),
         _ if i.m.strip_prefix("trap").is_some_and(super::is_condition) => no_trap(),
         "cinva" => Some(Timing::at_most(17)),
@@ -250,6 +251,23 @@ fn fpu(i: &Insn) -> Option<Timing> {
     if i.size == "p" {
         return None;
     }
+    // Table notes: converting an integer operand outside the FPU takes
+    // three clocks, an extended one two, a double immediate one.
+    let convert = |mode: Mode| match i.size {
+        "b" | "w" | "l" => 3,
+        "x" | "" => 2,
+        "d" if mode == Mode::Simple(Ea::Imm) => 1,
+        _ => 0,
+    };
+    let control_list = |op: usize| {
+        matches!(
+            i.op(op).split_once('/'),
+            Some(("fpcr" | "fpsr" | "fpiar", _))
+        )
+    };
+    // Listed for (An) only.
+    let at_an =
+        |op: usize, c: u32| (i.mode(op)? == Mode::Simple(Ea::Ind)).then(|| Timing::fixed(c));
     if is_fp_condition(m, "b") {
         return Some(Timing::range(
             2,
@@ -259,6 +277,10 @@ fn fpu(i: &Insn) -> Option<Timing> {
         ));
     }
     match m {
+        "save" => return at_an(0, 3),
+        "restore" => return at_an(0, 6),
+        "movem" if control_list(1) => return at_an(0, 7),
+        "movem" if control_list(0) => return at_an(1, 5),
         "move" | "movem" if control(1) => return fixed(6 + ea(i.mode(0)?)),
         "move" | "movem" if control(0) => return fixed(2 + ea(i.mode(1)?)),
         "movem" => {
@@ -275,7 +297,8 @@ fn fpu(i: &Insn) -> Option<Timing> {
         _ => (m, false),
     };
     if op == "move" && !rounded && fp(0) && !fp(1) {
-        return fixed(1 + ea(i.mode(1)?));
+        let dst = i.mode(1)?;
+        return fixed(1 + ea(dst) + convert(dst));
     }
     let base = match op {
         "abs" | "neg" | "cmp" | "move" | "tst" => 1,
@@ -294,5 +317,5 @@ fn fpu(i: &Insn) -> Option<Timing> {
         ("int" | "intrz", Mode::Simple(_)) => 0,
         _ => ea(src),
     };
-    fixed(base + extra)
+    fixed(base + extra + convert(src))
 }

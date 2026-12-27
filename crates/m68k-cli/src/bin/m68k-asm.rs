@@ -444,6 +444,12 @@ fn run_gas(args: &Args) -> Result<(), String> {
         }
         None => args.input.with_extension("bin"),
     };
+    let sources: Vec<&Path> = std::iter::once(&args.input)
+        .chain(&args.more_inputs)
+        .filter(|path| !is_dash(path))
+        .map(|path| path.as_path())
+        .collect();
+    check_outputs(args, &output_path, &sources)?;
     if let Some(path) = &args.sym {
         fs::write(path, gas_symbol_table(&image.symbols))
             .map_err(|e| format!("cannot write symbol table '{}': {}", path.display(), e))?;
@@ -515,6 +521,100 @@ fn gas_memory_map(image: &m68k_asm::gas::GasImage) -> String {
     out
 }
 
+/// Where the assembled file goes: `-o`, or the input's name with the
+/// extension of the format.
+fn output_path(args: &Args) -> Result<PathBuf, String> {
+    if let Some(path) = &args.output {
+        return Ok(path.clone());
+    }
+    if is_dash(&args.input) {
+        return Err(
+            "reading source from stdin requires an explicit -o/--output (use `-o -` for stdout)"
+                .into(),
+        );
+    }
+    Ok(args.input.with_extension(match args.format {
+        OutputFormatArg::Binary => "bin",
+        OutputFormatArg::Srecord => "srec",
+        OutputFormatArg::IntelHex => "hex",
+        OutputFormatArg::Elf => "o",
+        OutputFormatArg::Ieee695 => "ieee",
+        OutputFormatArg::HunkExe => "",
+        OutputFormatArg::Prg => "prg",
+    }))
+}
+
+/// Refuse to write over a file that was read, or two outputs into one file.
+fn check_outputs(args: &Args, output: &Path, sources: &[&Path]) -> Result<(), String> {
+    let extra = [
+        &args.listing,
+        &args.sym,
+        &args.map,
+        &args.depfile,
+        &args.stack_report,
+    ];
+    let outputs: Vec<&Path> = std::iter::once(output)
+        .chain(extra.into_iter().flatten().map(|p| p.as_path()))
+        .filter(|p| !is_dash(p))
+        .collect();
+    for (i, path) in outputs.iter().enumerate() {
+        if sources.iter().any(|source| same_file(source, path)) {
+            return Err(format!(
+                "output '{}' is a source file; choose another name",
+                path.display()
+            ));
+        }
+        // A device such as /dev/null takes any number of outputs.
+        let is_device = fs::metadata(path).is_ok_and(|m| !m.is_file());
+        let same = |other: &&Path| *other == *path || same_file(other, path);
+        if !is_device && outputs[..i].iter().any(same) {
+            return Err(format!(
+                "'{}' is named for two outputs; choose another name",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A section that only reserves space, at addresses other sections put code
+/// or data at, with the first of those addresses.
+fn reserved_over_code(asm: &Assembler) -> Option<(String, u32)> {
+    asm.sections.iter_sections().find_map(|(kind, section)| {
+        let (from, to) = section
+            .reserved
+            .filter(|_| section.instructions.is_empty())?;
+        let shared = asm
+            .code
+            .iter()
+            .filter(|i| i.size_bytes() > 0 && i.pc < to && i.pc + i.size_bytes() as u32 > from)
+            .map(|i| i.pc.max(from))
+            .min()?;
+        Some((kind.name().to_string(), shared))
+    })
+}
+
+/// Check that a format made of sections has some and can hold them.
+/// `stores_bss`: the format writes reserved space out.
+fn check_sections(asm: &Assembler, stores_bss: bool) -> Result<(), String> {
+    let mut any = false;
+    for (kind, section) in asm.sections.iter_sections() {
+        any |= !section.is_empty();
+        let size = section.reserved_size() as u64;
+        if size > MAX_IMAGE_SIZE && (stores_bss || !section.instructions.is_empty()) {
+            return Err(format!(
+                "section {} would be {size} bytes (limit {MAX_IMAGE_SIZE} bytes) \
+                 — check for a large gap between ORG-separated blocks",
+                kind.name()
+            ));
+        }
+    }
+    match any {
+        true => Ok(()),
+        false => Err("no code generated".into()),
+    }
+}
+
 fn run(args: Args) -> Result<(), String> {
     m68k_core::cpu_gate::validate_cpu_name(&args.cpu)?;
     if args.syntax == SyntaxArg::Gas {
@@ -550,6 +650,10 @@ fn run(args: Args) -> Result<(), String> {
         asm.set_cpu(&args.cpu);
         asm.set_fpu(args.fpu);
         asm.set_optimize(args.optimize);
+        asm.set_relocatable(matches!(
+            args.format,
+            OutputFormatArg::HunkExe | OutputFormatArg::Prg
+        ));
         asm.set_analysis(args.stack_check || args.flag_check || args.stack_report.is_some());
         for dir in &args.include_paths {
             asm.add_include_path(dir.clone());
@@ -565,10 +669,25 @@ fn run(args: Args) -> Result<(), String> {
     };
     let mut asm = new_assembler(origin);
 
+    let output_path = output_path(&args)?;
+    if args.depfile.is_some() && is_dash(&output_path) {
+        return Err("--depfile needs an output file to name as the make target, not stdout".into());
+    }
+    if (args.pad.is_some() || args.checksum.is_some()) && args.format != OutputFormatArg::Binary {
+        return Err("--pad and --checksum apply to binary output only (-f binary)".into());
+    }
+
     // Everything the assembler found, located in the file it was written
     // in, in source order. The run fails on any error, or on a warning
     // with --Werror; nothing is written then.
     let result = asm.assemble_bytes(&source);
+    // Before anything is written: a source replaced by its own symbol table
+    // is lost.
+    let sources: Vec<&Path> = std::iter::once(args.input.as_path())
+        .filter(|_| !reading_stdin)
+        .chain(asm.dependencies.iter().map(|p| p.as_path()))
+        .collect();
+    check_outputs(&args, &output_path, &sources)?;
     // The analyses read the encoded program, so they only make sense when
     // it assembled; their findings join the other diagnostics.
     if result.is_ok() {
@@ -606,7 +725,36 @@ fn run(args: Args) -> Result<(), String> {
             Some(line),
         );
     }
-    for diag in asm.diagnostics() {
+    if matches!(args.format, OutputFormatArg::HunkExe | OutputFormatArg::Prg)
+        && let Some(line) = asm.org_line
+    {
+        asm.errors.warning(
+            "ORG in a relocatable file: the loader chooses the addresses, so labels \
+             after it are absolute values that are not relocated",
+            Some(line),
+        );
+    }
+    let flat = matches!(
+        args.format,
+        OutputFormatArg::Binary | OutputFormatArg::Srecord | OutputFormatArg::IntelHex
+    );
+    if flat && let Some((name, addr)) = reserved_over_code(&asm) {
+        asm.errors.warning(
+            format!(
+                "the space section {name} reserves shares addresses with code from ${addr:X} \
+                 on in a flat image; give the section its own ORG"
+            ),
+            None,
+        );
+    }
+    for mut diag in asm.diagnostics() {
+        // An INCLUDE names a file from the including file's directory; an
+        // editor looks for it from the current one.
+        if let Some(path) = asm.include_paths_resolved.get(&diag.filename) {
+            let here = std::env::current_dir().unwrap_or_default();
+            let path = path.strip_prefix(&here).unwrap_or(path);
+            diag.filename = path.to_string_lossy().into_owned();
+        }
         eprintln!("{diag}");
     }
     let errors = asm.errors.errors.len() + usize::from(result.is_err() && !asm.errors.has_errors());
@@ -622,61 +770,17 @@ fn run(args: Args) -> Result<(), String> {
         ));
     }
 
-    // Determine output path. Deriving one from the input name is impossible
-    // when the source came from stdin, so `-o` is required in that case
-    // (`-o -` to pipe the result onward).
-    let output_path = match args.output.clone() {
-        Some(p) => p,
-        None if reading_stdin => {
-            return Err(
-                "reading source from stdin requires an explicit -o/--output (use `-o -` for stdout)"
-                    .to_string(),
-            );
-        }
-        None => {
-            let mut p = args.input.clone();
-            match args.format {
-                OutputFormatArg::Binary => {
-                    p.set_extension("bin");
-                }
-                OutputFormatArg::Srecord => {
-                    p.set_extension("srec");
-                }
-                OutputFormatArg::IntelHex => {
-                    p.set_extension("hex");
-                }
-                OutputFormatArg::Elf => {
-                    p.set_extension("o");
-                }
-                OutputFormatArg::Ieee695 => {
-                    p.set_extension("ieee");
-                }
-                OutputFormatArg::HunkExe => {
-                    p.set_extension("");
-                }
-                OutputFormatArg::Prg => {
-                    p.set_extension("prg");
-                }
-            }
-            p
-        }
-    };
-    // A source without an extension (hunk-exe default) or named after the
-    // output format (`code.bin` with -f binary) would otherwise be replaced
-    // by its own assembled output.
-    if !reading_stdin && !is_dash(&output_path) && same_file(&args.input, &output_path) {
+    if flat && let Some(addr) = first_overlap(&asm.code) {
         return Err(format!(
-            "output '{}' is the source file itself; pass -o to choose another name",
-            output_path.display()
+            "code overlaps at ${addr:X}: sections or ORG blocks share addresses in a flat \
+             image; give each section its own ORG or use a relocatable format"
         ));
+    }
+    if !flat {
+        check_sections(&asm, args.format == OutputFormatArg::Ieee695)?;
     }
     // Written ahead of the output, which has several exit paths below.
     if let Some(dep_path) = &args.depfile {
-        if is_dash(&output_path) {
-            return Err(
-                "--depfile needs an output file to name as the make target, not stdout".into(),
-            );
-        }
         let source = (!reading_stdin).then_some(args.input.as_path());
         fs::write(
             dep_path,
@@ -685,25 +789,12 @@ fn run(args: Args) -> Result<(), String> {
         .map_err(|e| format!("cannot write depfile '{}': {}", dep_path.display(), e))?;
     }
 
-    if matches!(
-        args.format,
-        OutputFormatArg::Binary | OutputFormatArg::Srecord | OutputFormatArg::IntelHex
-    ) && let Some(addr) = first_overlap(&asm.code)
-    {
-        return Err(format!(
-            "code overlaps at ${addr:X}: sections or ORG blocks share addresses in a flat \
-             image; give each section its own ORG or use a relocatable format"
-        ));
-    }
-    if (args.pad.is_some() || args.checksum.is_some()) && args.format != OutputFormatArg::Binary {
-        return Err("--pad and --checksum apply to binary output only (-f binary)".into());
-    }
-
     // Generate output
     // The relocatable formats assemble the source again with sections
     // moved to find which longwords are addresses.
     let reassemble = |origin: u32, overrides: &[(SectionKind, u32)]| {
         let mut moved = new_assembler(origin);
+        moved.set_quiet(true);
         for (kind, at) in overrides {
             moved.sections.set_origin_override(kind.clone(), *at);
         }
@@ -858,6 +949,8 @@ fn write_auxiliary_outputs(asm: &Assembler, args: &Args, input_name: &str) -> Re
         // stay blank and are counted.
         let mut models: Vec<&str> = Vec::new();
         let (mut cyc_min, mut cyc_max, mut cyc_unknown) = (0u32, Some(0u32), 0u32);
+        // Instructions whose fastest time the manual leaves open.
+        let mut cyc_bounds = 0u32;
         for instr in &asm.code {
             let bytes_str: Vec<String> = instr
                 .words
@@ -882,6 +975,7 @@ fn write_auxiliary_outputs(asm: &Assembler, args: &Args, input_name: &str) -> Re
                 .flatten();
             let cycles = match &timing {
                 Some(t) => {
+                    cyc_bounds += u32::from(t.is_upper_bound());
                     cyc_min += t.min;
                     cyc_max = cyc_max.zip(t.max).map(|(a, b)| a + b);
                     t.label.clone()
@@ -909,6 +1003,11 @@ fn write_auxiliary_outputs(asm: &Assembler, args: &Args, input_name: &str) -> Re
         listing.push_str(&format!(
             "\n; {model} cycles: {cyc_min} min, {max} max, {cyc_unknown} instructions without timing\n"
         ));
+        if cyc_bounds > 0 {
+            listing.push_str(&format!(
+                "; min includes {cyc_bounds} instructions at their maximum, the only time known\n"
+            ));
+        }
         fs::write(listing_path, &listing)
             .map_err(|e| format!("cannot write listing '{}': {}", listing_path.display(), e))?;
         eprintln!("Listing written -> {}", listing_path.display());
@@ -941,7 +1040,7 @@ fn write_auxiliary_outputs(asm: &Assembler, args: &Args, input_name: &str) -> Re
             map_out.push_str(&format!(
                 "${:06X}-${:06X}  {:>6} bytes  {}\n",
                 instr.pc,
-                instr.pc + size - 1,
+                instr.pc + size.saturating_sub(1),
                 size,
                 instr.source.as_deref().unwrap_or("").trim()
             ));

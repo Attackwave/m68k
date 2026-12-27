@@ -2,9 +2,10 @@
 
 use tower_lsp::lsp_types::{FormattingOptions, Position, Range, TextEdit};
 
-use crate::analysis::directives_docs::lookup_directive;
-use crate::document::Document;
-use m68k_core::tokens::{is_mnemonic, split_line_positional};
+use crate::document::{Document, macro_names};
+use m68k_asm::assembler::is_directive_name;
+use m68k_asm::label_before_call;
+use m68k_core::tokens::{comment_start, is_mnemonic, split_line_positional};
 
 /// Configuration options for m68k assembly formatting.
 #[derive(Debug, Clone)]
@@ -73,8 +74,13 @@ pub fn compute_formatting(doc: &Document, options: &FormattingOptions) -> Vec<Te
 }
 
 /// Format a complete assembly source string.
+///
+/// Only layout changes: a line whose tokens would come out different is
+/// kept as written.
 pub fn format_source(source: &str, config: &AsmFormatConfig) -> String {
     let mut output = Vec::new();
+    let macros = macro_names(source);
+    let is_macro = |name: &str| macros.contains(name);
 
     for line in source.lines() {
         let trimmed = line.trim();
@@ -92,24 +98,33 @@ pub fn format_source(source: &str, config: &AsmFormatConfig) -> String {
         }
 
         // Extract comment from end of line if present
-        let (code_part, comment_part) = extract_line_comment(line);
+        let (code_part, comment_part) = match comment_start(line) {
+            Some(at) => (&line[..at], Some(line[at..].trim_end())),
+            None => (line, None),
+        };
 
-        let (mut label, mut mnemonic, size, operands) = split_line_positional(code_part);
+        // `label call args`: the label gets the colon it lacks.
+        let with_colon = label_before_call(code_part, is_macro)
+            .map(|end| format!("{}:{}", &code_part[..end], &code_part[end..]));
+        let code_part = with_colon.as_deref().unwrap_or(code_part);
+        let parts = split_line_positional(code_part);
+        let (label, mnemonic, size, operands) = parts.clone();
 
-        if mnemonic.is_empty()
-            && let Some(ref lbl) = label
-        {
-            let lbl_lower = lbl.to_ascii_lowercase();
-            if is_mnemonic(&lbl_lower)
-                || is_mnemonic(lbl_lower.split('.').next().unwrap_or(&lbl_lower))
-                || lookup_directive(&lbl_lower).is_some()
-            {
-                mnemonic = lbl.clone();
-                label = None;
-            }
-        }
-
-        if mnemonic.is_empty() && label.is_none() {
+        // In a macro body a label or an instruction can depend on the
+        // arguments (`Loop\@:`, `\1 rts`), and only the expansion shows
+        // which of the two it is.
+        let depends_on_arguments = code_part
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.contains('\\'));
+        // In column 1 an unknown word is a label or a macro, both of which
+        // an included file may tell apart.
+        let unknown = label.is_none()
+            && !code_part.starts_with(char::is_whitespace)
+            && !is_mnemonic(&mnemonic)
+            && !is_directive_name(&mnemonic)
+            && !is_macro(&mnemonic);
+        if depends_on_arguments || unknown || (mnemonic.is_empty() && label.is_none()) {
             output.push(line.trim_end().to_string());
             continue;
         }
@@ -172,6 +187,11 @@ pub fn format_source(source: &str, config: &AsmFormatConfig) -> String {
             }
         }
 
+        if split_line_positional(&formatted_line) != parts {
+            output.push(line.trim_end().to_string());
+            continue;
+        }
+
         // 4. End-of-line comment
         if let Some(comment) = comment_part {
             let current_len = formatted_line.len();
@@ -181,7 +201,7 @@ pub fn format_source(source: &str, config: &AsmFormatConfig) -> String {
             } else {
                 formatted_line.push_str("  ");
             }
-            formatted_line.push_str(&comment);
+            formatted_line.push_str(comment);
         }
 
         output.push(formatted_line.trim_end().to_string());
@@ -192,30 +212,6 @@ pub fn format_source(source: &str, config: &AsmFormatConfig) -> String {
         result.push('\n');
     }
     result
-}
-
-fn extract_line_comment(line: &str) -> (&str, Option<String>) {
-    let mut in_quote = false;
-    let mut quote_char = ' ';
-
-    for (i, ch) in line.char_indices() {
-        if in_quote {
-            if ch == quote_char {
-                in_quote = false;
-            }
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            in_quote = true;
-            quote_char = ch;
-        } else if ch == ';' {
-            let code = &line[..i];
-            let comment = &line[i..];
-            return (code, Some(comment.trim_end().to_string()));
-        }
-    }
-
-    (line, None)
 }
 
 #[cfg(test)]
@@ -245,7 +241,7 @@ mod tests {
 
     #[test]
     fn test_format_source() {
-        let src = "START:\nmove.w #1,d0 ; set d0\n.loop: dbra d0,.loop\nrts\n";
+        let src = "START:\n move.w #1,d0 ; set d0\n.loop: dbra d0,.loop\n rts\n";
         let config = AsmFormatConfig::default();
         let formatted = format_source(src, &config);
 
@@ -254,6 +250,27 @@ mod tests {
         assert!(formatted.contains("    rts"));
         assert!(formatted.starts_with("START:\n"), "{formatted}");
         assert!(formatted.ends_with("rts\n") && !formatted.ends_with("\n\n"));
+    }
+
+    /// A word alone in column 1 is a label for the assembler, whatever it
+    /// is called; a label built from macro arguments keeps its spelling.
+    #[test]
+    fn format_keeps_labels_and_comments() {
+        let config = AsmFormatConfig::default();
+        for kept in [
+            "reset:",
+            "reset",
+            "END",
+            "Loop\\@: dbra d0,Loop\\@",
+            "\\1 rts",
+        ] {
+            assert_eq!(format_source(kept, &config), kept);
+        }
+        let formatted = format_source("FOO EQU 4    * the answer\n move.l A*2,d0\n", &config);
+        let mut lines = formatted.lines();
+        assert!(lines.next().unwrap().ends_with(" * the answer"));
+        assert!(lines.next().unwrap().ends_with("A*2, d0"));
+        assert_eq!(format_source(&formatted, &config), formatted);
     }
 
     /// Dropping an empty macro argument would move the later ones up.
@@ -268,5 +285,14 @@ mod tests {
             .collect();
         assert_eq!(operands, [", , 5", "<a,b>, , c", "1,"], "{formatted}");
         assert_eq!(format_source(&formatted, &config), formatted);
+    }
+
+    #[test]
+    fn a_label_before_a_macro_call_stays_a_label() {
+        let src = "m2 macro\n moveq #\\1,d0\n endm\nlab m2 3\nhere other 4\n";
+        let out = format_source(src, &AsmFormatConfig::default());
+        let call: Vec<&str> = out.lines().nth(3).unwrap().split_whitespace().collect();
+        assert_eq!(call, ["lab:", "m2", "3"]);
+        assert!(out.contains("\nhere other 4"), "{out}");
     }
 }

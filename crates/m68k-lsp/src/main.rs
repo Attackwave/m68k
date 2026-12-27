@@ -80,7 +80,7 @@ async fn main() {
         _ => m68k_core::cpu_gate::MinCpu::Mc68000,
     };
 
-    let stdin = tokio::io::stdin();
+    let (stdin, relay) = m68k_lsp::frames::filtered(tokio::io::stdin());
     let stdout = tokio::io::stdout();
 
     let (service, socket) = LspService::build(|client| {
@@ -110,4 +110,8 @@ async fn main() {
     .finish();
 
     Server::new(stdin, stdout, socket).serve(service).await;
+    // Reading standard input blocks a thread that would keep the process
+    // alive. The protocol wants a failure for `exit` without `shutdown`.
+    let shutdown = matches!(relay.await, Ok(Ok(true)));
+    std::process::exit(i32::from(!shutdown));
 }

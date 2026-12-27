@@ -25,6 +25,7 @@
 //! - OFS data blocks carry a 24-byte header, leaving 488 payload bytes;
 //!   FFS data blocks are raw 512-byte payload.
 
+use crate::amigados::{amiga_hash, from_latin1, same_name, to_latin1};
 use crate::floppy_base::FloppyError;
 
 pub(crate) const BLOCK_SIZE: usize = 512;
@@ -73,10 +74,10 @@ pub(crate) const OFF_PARENT: usize = 0x1F4;
 pub(crate) const OFF_EXTENSION: usize = 0x1F8;
 pub(crate) const OFF_SEC_TYPE: usize = 0x1FC;
 
-// Root-block-specific fields. `bm_flag` at 0x138 is not touched here: the
-// bitmap is updated in the same operation as the blocks it describes, so it
-// is never transiently invalid and the flag stays at -1 (valid) throughout —
-// which is what a cleanly unmounted volume shows.
+// Root-block-specific fields. `bm_flag` is only read: the bitmap is updated
+// in the same operation as the blocks it describes, so the flag stays at -1
+// (valid) throughout — which is what a cleanly unmounted volume shows.
+pub(crate) const OFF_ROOT_BM_FLAG: usize = 0x138;
 pub(crate) const OFF_ROOT_BM_PAGES: usize = 0x13C;
 
 // OFS data block fields.
@@ -95,22 +96,10 @@ pub(crate) fn block_offset(block: u32) -> usize {
     block as usize * BLOCK_SIZE
 }
 
-/// AmigaDOS filename hash. Kept in sync with the reader's implementation —
-/// see [`crate::amigados`] for the derivation and the 11-bit mask caveat.
-pub(crate) fn amiga_hash(name: &[u8]) -> u32 {
-    let mut hash: u32 = name.len() as u32;
-    for &b in name {
-        let c = b.to_ascii_uppercase();
-        hash = (hash.wrapping_mul(13).wrapping_add(c as u32)) & 0x7FF;
-    }
-    hash % HASH_TABLE_SIZE as u32
-}
-
 /// Write a BCPL string (1 length byte + chars) at `offset`, truncating to
 /// `max_len` bytes. The remaining field bytes are cleared, so rewriting a
 /// shorter name over a longer one leaves no tail behind.
-pub(crate) fn write_bcpl_string(block: &mut [u8], offset: usize, s: &str, max_len: usize) {
-    let bytes = s.as_bytes();
+pub(crate) fn write_bcpl_string(block: &mut [u8], offset: usize, bytes: &[u8], max_len: usize) {
     let len = bytes.len().min(max_len);
     block[offset] = len as u8;
     block[offset + 1..offset + 1 + max_len].fill(0);
@@ -119,7 +108,7 @@ pub(crate) fn write_bcpl_string(block: &mut [u8], offset: usize, s: &str, max_le
 
 pub(crate) fn read_bcpl_string(block: &[u8], offset: usize, max_len: usize) -> String {
     let len = (block[offset] as usize).min(max_len);
-    String::from_utf8_lossy(&block[offset + 1..offset + 1 + len]).into_owned()
+    from_latin1(&block[offset + 1..offset + 1 + len])
 }
 
 /// Standard AmigaDOS block checksum: the value that makes the sum of all
@@ -344,6 +333,8 @@ pub struct AmigaFsWriter<'a> {
     total_blocks: u32,
     bitmap: Bitmap,
     ffs: bool,
+    /// International Mode: accented letters fold in names.
+    intl: bool,
 }
 
 impl<'a> AmigaFsWriter<'a> {
@@ -365,7 +356,16 @@ impl<'a> AmigaFsWriter<'a> {
                 "not an AmigaDOS volume (no DOS signature)",
             ));
         }
+        // Above these come the directory cache and long file name formats,
+        // whose extra structures this writer does not maintain.
+        if image[3] > 3 {
+            return Err(FloppyError::new(format!(
+                "cannot write to a DOS\\{} volume (directory cache or long file names)",
+                image[3]
+            )));
+        }
         let ffs = image[3] & 1 == 1;
+        let intl = image[3] & 2 != 0;
         let total_blocks = (image.len() / BLOCK_SIZE) as u32;
         let root_block = total_blocks / 2;
 
@@ -379,12 +379,25 @@ impl<'a> AmigaFsWriter<'a> {
             )));
         }
         let bitmap = Bitmap::from_root(image, root_block, total_blocks)?;
+        // An interrupted write leaves the bitmap behind the files. Allocating
+        // from it would hand out blocks that files still use.
+        let stale = |page: &u32| {
+            let off = block_offset(*page);
+            read_u32(image, off) != block_checksum(&image[off..off + BLOCK_SIZE], 0)
+        };
+        if read_u32(image, root + OFF_ROOT_BM_FLAG) != u32::MAX || bitmap.pages.iter().any(stale) {
+            return Err(FloppyError::new(
+                "the volume's block bitmap is marked invalid or damaged (interrupted write?); \
+                 validate the disk on an Amiga before writing to it",
+            ));
+        }
         Ok(Self {
             image,
             root_block,
             total_blocks,
             bitmap,
             ffs,
+            intl,
         })
     }
 
@@ -436,7 +449,7 @@ impl<'a> AmigaFsWriter<'a> {
         name: &str,
     ) -> Result<Option<(u32, Option<u32>)>, FloppyError> {
         let dir_off = self.check_block(dir_block)?;
-        let bucket = amiga_hash(name.as_bytes()) as usize;
+        let bucket = amiga_hash(&to_latin1(name)?, self.intl) as usize;
         let mut current = read_u32(self.image, dir_off + OFF_TABLE + bucket * 4);
         let mut previous: Option<u32> = None;
         // Bounded by the volume size: a corrupted chain that loops back on
@@ -452,7 +465,7 @@ impl<'a> AmigaFsWriter<'a> {
             }
             let off = self.check_block(current)?;
             let entry_name = read_bcpl_string(self.image, off + OFF_NAME, 30);
-            if entry_name.eq_ignore_ascii_case(name) {
+            if same_name(&entry_name, name, self.intl) {
                 return Ok(Some((current, previous)));
             }
             previous = Some(current);
@@ -467,7 +480,7 @@ impl<'a> AmigaFsWriter<'a> {
     fn link_into_dir(&mut self, dir_block: u32, entry_block: u32) -> Result<(), FloppyError> {
         let entry_off = self.check_block(entry_block)?;
         let name = read_bcpl_string(self.image, entry_off + OFF_NAME, 30);
-        let bucket = amiga_hash(name.as_bytes()) as usize;
+        let bucket = amiga_hash(&to_latin1(&name)?, self.intl) as usize;
         let dir_off = self.check_block(dir_block)?;
 
         let bucket_off = dir_off + OFF_TABLE + bucket * 4;
@@ -535,7 +548,7 @@ impl<'a> AmigaFsWriter<'a> {
                 fix_block_checksum(self.image, prev, OFF_CHECKSUM);
             }
             None => {
-                let bucket = amiga_hash(name.as_bytes()) as usize;
+                let bucket = amiga_hash(&to_latin1(&name)?, self.intl) as usize;
                 let dir_off = self.check_block(dir_block)?;
                 write_u32(self.image, dir_off + OFF_TABLE + bucket * 4, next);
                 fix_block_checksum(self.image, dir_block, OFF_CHECKSUM);
@@ -706,7 +719,7 @@ impl<'a> AmigaFsWriter<'a> {
         write_u32(self.image, hoff + OFF_DAYS, days);
         write_u32(self.image, hoff + OFF_MINS, mins);
         write_u32(self.image, hoff + OFF_TICKS, ticks);
-        write_bcpl_string(self.image, hoff + OFF_NAME, name, 30);
+        write_bcpl_string(self.image, hoff + OFF_NAME, &to_latin1(name)?, 30);
         write_u32(self.image, hoff + OFF_SEC_TYPE, ST_FILE as u32);
         write_u32(
             self.image,
@@ -836,7 +849,7 @@ impl<'a> AmigaFsWriter<'a> {
         write_u32(self.image, off + OFF_DAYS, days);
         write_u32(self.image, off + OFF_MINS, mins);
         write_u32(self.image, off + OFF_TICKS, ticks);
-        write_bcpl_string(self.image, off + OFF_NAME, name, 30);
+        write_bcpl_string(self.image, off + OFF_NAME, &to_latin1(name)?, 30);
         write_u32(self.image, off + OFF_SEC_TYPE, ST_USERDIR as u32);
         // The hash table is left zeroed: an empty directory.
         fix_block_checksum(self.image, block, OFF_CHECKSUM);
@@ -912,7 +925,7 @@ impl<'a> AmigaFsWriter<'a> {
 
         self.unlink_from_dir(from_dir, block)?;
         let off = self.check_block(block)?;
-        write_bcpl_string(self.image, off + OFF_NAME, to_name, 30);
+        write_bcpl_string(self.image, off + OFF_NAME, &to_latin1(to_name)?, 30);
         fix_block_checksum(self.image, block, OFF_CHECKSUM);
         self.link_into_dir(to_dir, block)
     }
@@ -942,15 +955,16 @@ impl<'a> AmigaFsWriter<'a> {
 
     /// Set an entry's comment (AmigaDOS `FileNote`), max 79 characters.
     pub fn set_comment(&mut self, path: &str, comment: &str) -> Result<(), FloppyError> {
+        let comment = to_latin1(comment)?;
         if comment.len() > 79 {
             return Err(FloppyError::new(format!(
                 "comment is {} bytes, the on-disk field holds 79",
                 comment.len()
             )));
         }
-        let block = self.resolve_existing(path)?;
+        let block = self.resolve_entry(path)?;
         let off = self.check_block(block)?;
-        write_bcpl_string(self.image, off + OFF_COMMENT, comment, 79);
+        write_bcpl_string(self.image, off + OFF_COMMENT, &comment, 79);
         fix_block_checksum(self.image, block, OFF_CHECKSUM);
         Ok(())
     }
@@ -964,7 +978,7 @@ impl<'a> AmigaFsWriter<'a> {
 
     /// Set an entry's protection bits (the AmigaDOS RWED/HSPA mask).
     pub fn set_protection(&mut self, path: &str, bits: u32) -> Result<(), FloppyError> {
-        let block = self.resolve_existing(path)?;
+        let block = self.resolve_entry(path)?;
         let off = self.check_block(block)?;
         write_u32(self.image, off + OFF_PROTECT, bits);
         fix_block_checksum(self.image, block, OFF_CHECKSUM);
@@ -983,12 +997,23 @@ impl<'a> AmigaFsWriter<'a> {
             .ok_or_else(|| FloppyError::new(format!("{:?} does not exist", path)))
     }
 
+    /// [`Self::resolve_existing`] for the fields the root block lacks: it
+    /// has the bitmap pointers where a file or directory has them.
+    fn resolve_entry(&self, path: &str) -> Result<u32, FloppyError> {
+        match self.resolve_existing(path)? {
+            block if block == self.root_block => Err(FloppyError::new(
+                "the root directory has no comment and no protection bits",
+            )),
+            block => Ok(block),
+        }
+    }
+
     /// Set the volume name in the root block.
     pub fn set_volume_name(&mut self, name: &str) -> Result<(), FloppyError> {
         check_amiga_name(name)?;
         let root = self.root_block;
         let off = self.check_block(root)?;
-        write_bcpl_string(self.image, off + OFF_NAME, name, 30);
+        write_bcpl_string(self.image, off + OFF_NAME, &to_latin1(name)?, 30);
         fix_block_checksum(self.image, root, OFF_CHECKSUM);
         Ok(())
     }
@@ -998,7 +1023,8 @@ impl<'a> AmigaFsWriter<'a> {
 /// path separators) or control characters; such a name could not be
 /// typed or resolved on the Amiga.
 pub fn check_amiga_name(name: &str) -> Result<(), FloppyError> {
-    if name.is_empty() || name.len() > 30 {
+    let len = to_latin1(name)?.len();
+    if len == 0 || len > 30 {
         return Err(FloppyError::new(format!(
             "name {name:?} must be 1 to 30 bytes long"
         )));
@@ -1415,10 +1441,10 @@ mod tests {
         // A fresh disk allocates increasing header blocks. Renaming an older
         // entry into a bucket, then reusing a freed block, exercises insertion
         // at the head and in the middle as well as ordinary tail insertion.
-        let bucket = amiga_hash(b"COLLISION");
+        let bucket = amiga_hash(b"COLLISION", false);
         let names: Vec<String> = (0..1000)
             .map(|i| format!("N{i}"))
-            .filter(|name| amiga_hash(name.as_bytes()) == bucket)
+            .filter(|name| amiga_hash(name.as_bytes(), false) == bucket)
             .take(5)
             .collect();
         assert_eq!(names.len(), 5);
@@ -1470,10 +1496,10 @@ mod tests {
         // must relink, not truncate the chain.
         let mut image = format_empty_ofs_disk("TestDisk").unwrap();
         let mut names: Vec<String> = Vec::new();
-        let target_bucket = amiga_hash(b"AAA");
+        let target_bucket = amiga_hash(b"AAA", false);
         for i in 0..500 {
             let n = format!("N{}", i);
-            if amiga_hash(n.as_bytes()) == target_bucket {
+            if amiga_hash(n.as_bytes(), false) == target_bucket {
                 names.push(n);
             }
             if names.len() == 3 {
@@ -1651,11 +1677,65 @@ mod tests {
         // files in buckets the reader never looks in.
         for name in ["cybernetix", "S", "IMPORTANT.DOC", "a", "Zzz9", "add44k"] {
             assert_eq!(
-                amiga_hash(name.as_bytes()),
+                amiga_hash(name.as_bytes(), false),
                 crate::amigados::amiga_hash_for_test(name.as_bytes()),
                 "hash mismatch for {:?}",
                 name
             );
+        }
+    }
+
+    /// Allocating from a bitmap that is behind the files would overwrite
+    /// them, and newer volume formats keep structures this writer does not.
+    #[test]
+    fn mount_refuses_what_it_would_damage() {
+        let good = crate::adf_writer::format_empty_ofs_disk("D").unwrap();
+        let root = block_offset(880);
+        let refused = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut image = good.clone();
+            change(&mut image);
+            AmigaFsWriter::mount(&mut image).is_err()
+        };
+        assert!(!refused(&|_| {}));
+        assert!(refused(&|i| write_u32(i, root + OFF_ROOT_BM_FLAG, 0)));
+        let page = read_u32(&good, root + OFF_ROOT_BM_PAGES);
+        assert!(refused(&|i| i[block_offset(page) + 8] ^= 1));
+        for kind in 4..=7 {
+            assert!(refused(&|i| i[3] = kind), "DOS{kind}");
+        }
+    }
+
+    #[test]
+    fn root_has_no_comment_or_protection() {
+        let mut image = crate::adf_writer::format_empty_ofs_disk("D").unwrap();
+        let before = image.clone();
+        let mut w = AmigaFsWriter::mount(&mut image).unwrap();
+        assert!(w.set_protection("/", u32::MAX).is_err());
+        assert!(w.set_comment("/", "text").is_err());
+        assert_eq!(image, before);
+    }
+
+    /// Names are Latin-1 on the disk; International Mode ignores the case
+    /// of accented letters too.
+    #[test]
+    fn accented_names() {
+        for (kind, folds) in [(0, false), (2, true)] {
+            let mut image = crate::adf_writer::format_empty_ofs_disk("D").unwrap();
+            image[3] = kind;
+            crate::adf_writer::fix_bootblock_checksum(&mut image).unwrap();
+            let mut w = AmigaFsWriter::mount(&mut image).unwrap();
+            let block = w.write_file("grün", b"u").unwrap();
+            w.write_file("grän", b"a").unwrap();
+            assert!(w.write_file("日本", b"").is_err());
+            assert_eq!(w.resolve("GRÜN").unwrap().is_some(), folds);
+            let name = block_offset(block) + OFF_NAME;
+            assert_eq!(image[name..name + 5], *b"\x04gr\xFCn");
+            assert_eq!(read_file(&image, "grün"), b"u");
+            assert_eq!(read_file(&image, "grän"), b"a");
+            AmigaFsWriter::mount(&mut image)
+                .unwrap()
+                .delete_file("grün")
+                .unwrap();
         }
     }
 }

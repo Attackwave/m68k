@@ -129,6 +129,28 @@ pub(crate) fn fpu_cc(cond: &str) -> Option<u16> {
     })
 }
 
+/// `value` as an immediate of the given size: a 32-bit spelling of a small
+/// negative number (`#$FFFFFFFE` with `.w`) is that number.
+pub(crate) fn sign_extended(value: i64, mnemonic: &str, size: Option<&str>) -> i64 {
+    let bits = match size.map(str::to_ascii_lowercase).as_deref() {
+        Some("b") => 7,
+        Some("w") => 15,
+        // Without a size nearly everything is `.w`; these are not.
+        None if !mnemonic.eq_ignore_ascii_case("moveq")
+            && !mnemonic.to_ascii_lowercase().starts_with(['f', 'b']) =>
+        {
+            15
+        }
+        _ => return value,
+    };
+    let wrapped = value - (1 << 32);
+    if (-(1i64 << bits)..0).contains(&wrapped) {
+        wrapped
+    } else {
+        value
+    }
+}
+
 /// A 16-bit immediate field (signed or unsigned spelling). Casting with
 /// `as u16` silently kept the low half of `#$10000`.
 fn imm_word(v: i64, what: &str) -> Result<u16, AsmError> {
@@ -319,7 +341,7 @@ pub fn encode_instruction(
         "LINK" => {
             let sz = size.unwrap_or("w");
             if let (Some(Operand::AddrReg(rn)), Some(Operand::Immediate(disp))) = (src, dst) {
-                enc_link(*rn, *disp as i32, sz, cpu)
+                enc_link(*rn, *disp, sz, cpu)
             } else {
                 Err(AsmError::new("LINK requires An and displacement"))
             }
@@ -409,14 +431,20 @@ pub fn encode_instruction(
         "ADDQ" => {
             let sz = size.unwrap_or("w");
             match (src, dst) {
-                (Some(Operand::Immediate(n)), Some(d)) => enc_addq(*n as u8, d, sz, pc + 4, cpu),
+                (Some(Operand::Immediate(n)), Some(d)) => {
+                    let n = crate::enc_flow::field(*n, 1..=8, "quick immediate")?;
+                    enc_addq(n as u8, d, sz, pc + 4, cpu)
+                }
                 _ => Err(AsmError::new("ADDQ requires immediate and destination")),
             }
         }
         "SUBQ" => {
             let sz = size.unwrap_or("w");
             match (src, dst) {
-                (Some(Operand::Immediate(n)), Some(d)) => enc_subq(*n as u8, d, sz, pc + 4, cpu),
+                (Some(Operand::Immediate(n)), Some(d)) => {
+                    let n = crate::enc_flow::field(*n, 1..=8, "quick immediate")?;
+                    enc_subq(n as u8, d, sz, pc + 4, cpu)
+                }
                 _ => Err(AsmError::new("SUBQ requires immediate and destination")),
             }
         }
@@ -592,9 +620,12 @@ pub fn encode_instruction(
             let mn = mnemonic.to_lowercase();
             match (src, dst) {
                 // `<shift> #count,Dn` — immediate shift count.
-                (Some(Operand::Immediate(n)), Some(Operand::DataReg(rn))) => {
-                    enc_shift_reg(&mn, *n as u8, *rn, sz)
-                }
+                (Some(Operand::Immediate(n)), Some(Operand::DataReg(rn))) => enc_shift_reg(
+                    &mn,
+                    crate::enc_flow::field(*n, 1..=8, "shift count")? as u8,
+                    *rn,
+                    sz,
+                ),
                 // `<shift> Dm,Dn` — shift count taken from a register.
                 // Previously rejected outright ("Shift requires count and
                 // Dn"), even though it's the form loops use.
@@ -608,7 +639,11 @@ pub fn encode_instruction(
                 // The written size is passed on, so `lsl.l (a0)` is
                 // rejected instead of silently becoming `.w`.
                 (Some(d), None) | (None, Some(d)) => enc_shift_mem(&mn, d, sz, pc + 4, cpu),
-                (Some(_), Some(d)) => enc_shift_mem(&mn, d, sz, pc + 4, cpu),
+                // The count may be written, but only 1 has an encoding.
+                (Some(Operand::Immediate(1)), Some(d)) => enc_shift_mem(&mn, d, sz, pc + 4, cpu),
+                (Some(_), Some(_)) => Err(AsmError::new(format!(
+                    "{mnemonic} shifts memory by one bit only; another count needs a data register"
+                ))),
                 _ => Err(AsmError::new("Shift requires destination operand")),
             }
         }
@@ -759,7 +794,7 @@ pub fn encode_instruction(
             // it to the mask it denotes here. Bits 0-7 are D0-D7, bits
             // 8-15 A0-A7, the same numbering the list parser produces.
             let as_mask = |op: &Operand| match op {
-                Operand::Immediate(mask) => Some(*mask as u16),
+                Operand::Immediate(mask) => u16::try_from(*mask).ok(),
                 Operand::DataReg(n) => Some(1u16 << n),
                 Operand::AddrReg(n) => Some(1u16 << (n + 8)),
                 _ => None,
@@ -989,7 +1024,12 @@ pub fn encode_instruction(
             };
             let imm = match (src, size) {
                 (Some(Operand::Immediate(v)), sz) => Some((*v, sz.unwrap_or("w"))),
-                _ => None,
+                (None, None) => None,
+                _ => {
+                    return Err(AsmError::new(format!(
+                        "{mnemonic} takes no operand, or with .W/.L an immediate"
+                    )));
+                }
             };
             enc_trapcc(cond, imm, cpu)
         }
@@ -1074,16 +1114,22 @@ pub fn encode_instruction(
 
         // Bitfield instructions (68020+): BFxxx ea{offset:width}[,Dn]
         "BFTST" | "BFCHG" | "BFCLR" | "BFSET" | "BFEXTU" | "BFEXTS" | "BFFFO" => match (src, dst) {
-            (Some(bf @ Operand::Bitfield(..)), Some(Operand::DataReg(rn))) => {
+            (Some(bf @ Operand::Bitfield(..)), Some(Operand::DataReg(rn)))
+                if matches!(mnemonic, "BFEXTU" | "BFEXTS" | "BFFFO") =>
+            {
                 enc_bitfield(mnemonic, bf, Some(*rn), pc + 6, cpu)
             }
-            (Some(bf @ Operand::Bitfield(..)), None) => {
+            (Some(bf @ Operand::Bitfield(..)), None)
+                if matches!(mnemonic, "BFTST" | "BFCHG" | "BFCLR" | "BFSET") =>
+            {
                 enc_bitfield(mnemonic, bf, None, pc + 6, cpu)
             }
-            _ => Err(AsmError::new(format!(
-                "{} requires bitfield operand: ea{{offset:width}}[,Dn]",
-                mnemonic
-            ))),
+            _ => Err(AsmError::new(match mnemonic {
+                "BFEXTU" | "BFEXTS" | "BFFFO" => {
+                    format!("{mnemonic} requires ea{{offset:width}},Dn")
+                }
+                _ => format!("{mnemonic} requires ea{{offset:width}} and nothing else"),
+            })),
         },
         // BFINS Dn,ea{offset:width} - operand order is reversed vs. the other BFxxx forms
         "BFINS" => match (src, dst) {
@@ -1112,6 +1158,10 @@ pub fn encode_instruction(
                 (Some(s), Some(Operand::FpReg(fpd))) => {
                     enc_fpu_short(cmd, s, *fpd, size, pc + 6, cpu)
                 }
+                // The one-operand functions work in place.
+                (Some(Operand::FpReg(fp)), None) if is_monadic_short(mnemonic) => {
+                    enc_fpu_short(cmd, &Operand::FpReg(*fp), *fp, size, pc + 6, cpu)
+                }
                 _ => Err(AsmError::new(format!("{} requires <ea>,FPn", mnemonic))),
             }
         }
@@ -1136,8 +1186,11 @@ pub fn encode_instruction(
         },
 
         // FMOVEM: FPn-list<->mem, ctrl-reg-list<->mem
+        "FMOVEM" if fmovem_size_mismatch(size, src, dst) => Err(AsmError::new(
+            "FMOVEM moves data registers as .X and control registers as .L",
+        )),
         "FMOVEM" => match (src, dst) {
-            (Some(Operand::Immediate(mask)), Some(d)) => {
+            (Some(Operand::Immediate(mask)), Some(d)) if !matches!(d, Operand::FpCtrlList(_)) => {
                 enc_fmovem_regs_to_mem(FpRegSet(*mask as u8), d, pc + 6, cpu)
             }
             (Some(s), Some(Operand::Immediate(mask))) => {
@@ -1215,7 +1268,12 @@ pub fn encode_instruction(
             let cc = fpu_cc(&mnemonic[5..]).unwrap();
             let imm = match (src, size) {
                 (Some(Operand::Immediate(v)), sz) => Some((*v, sz.unwrap_or("w"))),
-                _ => None,
+                (None, None) => None,
+                _ => {
+                    return Err(AsmError::new(format!(
+                        "{mnemonic} takes no operand, or with .W/.L an immediate"
+                    )));
+                }
             };
             enc_ftrapcc(cc, imm)
         }
@@ -1251,10 +1309,8 @@ pub fn encode_instruction(
                     None => err("a destination operand"),
                 },
                 PmmuCond::Trap => match src.or(dst) {
-                    None => Ok(enc_ptrapcc(cc, None)),
-                    Some(Operand::Immediate(v)) => {
-                        Ok(enc_ptrapcc(cc, Some((*v, size.unwrap_or("w")))))
-                    }
+                    None => enc_ptrapcc(cc, None),
+                    Some(Operand::Immediate(v)) => enc_ptrapcc(cc, Some((*v, size.unwrap_or("w")))),
                     Some(_) => err("an immediate operand or none"),
                 },
             }
@@ -1412,6 +1468,49 @@ pub fn encode_instruction_ex(
         };
     }
     encode_instruction(mnemonic, size, src, dst, pc, cpu)
+}
+
+/// Whether `cc` is a condition of the family that `prefix` starts: `s` and
+/// `trap` test the CPU's flags, `f...` the FPU's.
+pub(crate) fn is_condition(prefix: &str, cc: &str) -> bool {
+    match prefix.as_bytes().first() {
+        Some(b'f') => fpu_cc(&cc.to_ascii_uppercase()).is_some(),
+        _ => matches!(
+            cc,
+            "t" | "f"
+                | "hi"
+                | "ls"
+                | "cc"
+                | "hs"
+                | "cs"
+                | "lo"
+                | "ne"
+                | "eq"
+                | "vc"
+                | "vs"
+                | "pl"
+                | "mi"
+                | "ge"
+                | "lt"
+                | "gt"
+                | "le"
+        ),
+    }
+}
+
+/// The single- and double-rounding forms of the one-operand functions.
+fn is_monadic_short(mnemonic: &str) -> bool {
+    matches!(
+        mnemonic,
+        "FSABS" | "FSNEG" | "FSSQRT" | "FDABS" | "FDNEG" | "FDSQRT"
+    )
+}
+
+fn fmovem_size_mismatch(size: Option<&str>, src: Option<&Operand>, dst: Option<&Operand>) -> bool {
+    let control = [src, dst]
+        .iter()
+        .any(|op| matches!(op, Some(Operand::FpCtrlList(_))));
+    size.is_some_and(|s| !s.eq_ignore_ascii_case(if control { "l" } else { "x" }))
 }
 
 #[cfg(test)]

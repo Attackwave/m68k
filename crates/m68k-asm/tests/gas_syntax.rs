@@ -498,3 +498,39 @@ fn weak_symbols_and_aliases() {
     let e = at("68000", &[("a.s", "\t.set a,b\n\t.set b,a+1\n\t.long a\n")]).unwrap_err();
     assert!(e.iter().any(|m| m.contains("in terms of itself")), "{e:?}");
 }
+
+#[test]
+fn negative_byte_immediates_leave_the_fpu_command_word_alone() {
+    let source = "\tfmove.b #-1,%fp0\n\tfadd.b #-3,%fp1\n\tand.w #0xFFFFFFF0,%d0\n";
+    let files = [m68k_asm::gas::SourceFile {
+        name: "a.s".into(),
+        text: source.into(),
+    }];
+    let image = m68k_asm::gas::assemble(&files, "68020", false, 0).unwrap();
+    let expected = [
+        0xF2, 0x3C, 0x58, 0x00, 0xFF, 0xFF, 0xF2, 0x3C, 0x58, 0xA2, 0xFF, 0xFD, 0x02, 0x40, 0xFF,
+        0xF0,
+    ];
+    assert_eq!(image.image, expected);
+}
+
+#[test]
+fn merged_strings_keep_their_alignment() {
+    let source = "\tlea .LC0,%a0\n\tlea .LC1,%a1\n\
+                  \t.section .rodata.str1.2,\"aMS\",@progbits,1\n\t.align 2\n\
+                  .LC0:\t.string \"xbc\"\n\t.align 2\n.LC1:\t.string \"bc\"\n\t.align 4\n\
+                  .LC2:\t.string \"abc\"\n";
+    let files = [m68k_asm::gas::SourceFile {
+        name: "a.s".into(),
+        text: source.into(),
+    }];
+    let image = m68k_asm::gas::assemble(&files, "68000", false, 0)
+        .unwrap()
+        .image;
+    let address = |at: usize| u32::from_be_bytes(image[at..at + 4].try_into().unwrap()) as usize;
+    for (at, text) in [(2, &b"xbc\0"[..]), (8, b"bc\0")] {
+        let to = address(at);
+        assert_eq!(to % 2, 0);
+        assert_eq!(&image[to..to + text.len()], text);
+    }
+}
