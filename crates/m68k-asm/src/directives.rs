@@ -837,9 +837,59 @@ pub fn read_source_file(path: &Path) -> std::io::Result<String> {
             format!("larger than {MAX_SOURCE_BYTES} bytes"),
         ));
     }
-    let mut text = String::with_capacity(meta.len() as usize);
-    file.take(MAX_SOURCE_BYTES).read_to_string(&mut text)?;
-    Ok(text)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_SOURCE_BYTES).read_to_end(&mut bytes)?;
+    Ok(decode_source(bytes))
+}
+
+/// First of the 128 private-use characters that stand for the bytes
+/// $80-$FF of a source that is not UTF-8.
+const RAW_BYTES: u32 = 0xF780;
+
+/// The text of a source file. Amiga sources and the system headers are
+/// commonly Latin-1. A file that is not UTF-8 keeps each of its bytes above
+/// $7F as one private-use character, which [`source_bytes`] turns back, so
+/// that a string in `DC.B` holds the bytes of the file.
+pub fn decode_source(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| {
+        e.as_bytes()
+            .iter()
+            .map(|&b| match b {
+                0..=0x7F => char::from(b),
+                _ => char::from_u32(RAW_BYTES + u32::from(b & 0x7F)).unwrap_or('?'),
+            })
+            .collect()
+    })
+}
+
+/// The byte of the file that `c` stands for, if it is one of the characters
+/// [`decode_source`] made up.
+fn raw_byte(c: char) -> Option<u8> {
+    let offset = u32::from(c).checked_sub(RAW_BYTES)?;
+    u8::try_from(offset)
+        .ok()
+        .filter(|b| *b < 0x80)
+        .map(|b| b | 0x80)
+}
+
+/// The bytes `text` has in the source file.
+fn source_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match raw_byte(c) {
+            Some(byte) => out.push(byte),
+            None => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    out
+}
+
+/// `text` for a message: the bytes of a source that is not UTF-8 are read as
+/// Latin-1.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| raw_byte(c).map_or(c, char::from))
+        .collect()
 }
 
 /// Largest INCBIN block: the 68000's 24-bit address space.
@@ -1086,6 +1136,15 @@ pub(crate) fn evaluate_constant(
     (pos == tokens.len()).then_some(value)
 }
 
+/// Whether an expression names a symbol that `matches`.
+pub(crate) fn names_symbol(text: &str, matches: impl Fn(&str) -> bool) -> bool {
+    tokenize_expr(text.trim(), 0).is_ok_and(|tokens| {
+        tokens
+            .iter()
+            .any(|t| matches!(t, ExprToken::Ident(name) if matches(name)))
+    })
+}
+
 /// Whether an expression asks `DEFINED()`.
 pub(crate) fn asks_defined(text: &str) -> bool {
     tokenize_expr(text, 0).is_ok_and(|tokens| position_of_defined(&tokens).is_some())
@@ -1193,7 +1252,7 @@ fn tokenize_expr(text: &str, pc: u32) -> Result<Vec<ExprToken>, String> {
             // right-justified, so 'ab' is $6162 and 'Hell' is $48656C6C.
             // Taking only the first byte made `CMPI.L #'Hell',D0` compare
             // against 'H' without any message.
-            let bytes = s.as_bytes();
+            let bytes = source_bytes(&s);
             if bytes.is_empty() || bytes.len() > 4 {
                 return Err(format!(
                     "character constant {quote}{s}{quote} must have 1 to 4 characters"
@@ -1343,6 +1402,11 @@ fn tokenize_expr(text: &str, pc: u32) -> Result<Vec<ExprToken>, String> {
             i += 2;
             continue;
         }
+        if ch == '<' && i + 1 < chars.len() && chars[i + 1] == '>' {
+            tokens.push(ExprToken::Op("!=".to_string()));
+            i += 2;
+            continue;
+        }
         if ch == '!' && i + 1 < chars.len() && chars[i + 1] == '=' {
             tokens.push(ExprToken::Op("!=".to_string()));
             i += 2;
@@ -1410,10 +1474,10 @@ fn tokenize_expr(text: &str, pc: u32) -> Result<Vec<ExprToken>, String> {
 ///
 /// Precedence (lowest to highest):
 /// ||, &&
-/// |
+/// |, ! (`!` between two operands is bitwise OR; before one it is unary)
 /// ^
 /// &
-/// ==, !=, <, <=, >, >=
+/// ==, =, !=, <>, <, <=, >, >=
 /// <<, >>
 /// +, -
 /// *, /, %
@@ -1476,7 +1540,7 @@ fn parse_expr_bit_or(
     loop {
         if *pos < tokens.len()
             && let ExprToken::Op(op) = &tokens[*pos]
-            && op == "|"
+            && (op == "|" || op == "!")
         {
             *pos += 1;
             let right = parse_expr_xor(tokens, pos, symbols)?;
@@ -1547,7 +1611,7 @@ fn parse_expr_cmp(
             && let ExprToken::Op(op) = &tokens[*pos]
         {
             match op.as_str() {
-                "==" => {
+                "==" | "=" => {
                     *pos += 1;
                     let right = parse_expr_shift(tokens, pos, symbols)?;
                     left = if left == right { 1 } else { 0 };
@@ -1958,7 +2022,7 @@ pub fn parse_dc_string(s: &str) -> Result<Vec<u8>, String> {
         Some(q @ ('\'' | '"')) => parsed.replace(&format!("{q}{q}"), &q.to_string()),
         _ => parsed,
     };
-    Ok(parsed.as_bytes().to_vec())
+    Ok(source_bytes(&parsed))
 }
 
 // ---------------------------------------------------------------------------

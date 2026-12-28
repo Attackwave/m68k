@@ -249,3 +249,84 @@ fn complements_are_32_bits_wide() {
         assert!(assemble("68000", line).is_err(), "{line}");
     }
 }
+
+/// Between two operands `!` is the bitwise OR of the Amiga headers, before
+/// one it stays the complement.
+#[test]
+fn exclamation_mark_between_operands_is_or() {
+    for (line, value) in [
+        ("dc.l 1!2", 3_u32),
+        ("dc.l (A!B)\nA equ $10\nB equ $01", 0x11),
+        ("dc.l ('B'<<24)!('A'<<16)!('D'<<8)", 0x4241_4400),
+        ("dc.l 1!2&2", 3),
+        ("dc.l !1", 0xFFFF_FFFE),
+        ("dc.l 1!~1", 0xFFFF_FFFF),
+        ("dc.l 1!=2", 1),
+        ("dc.l 1<>1", 0),
+        ("dc.l 2*3=6", 1),
+    ] {
+        let words = vec![(value >> 16) as u16, value as u16];
+        assert_eq!(assemble("68000", line), Ok(words), "{line}");
+    }
+    assert!(assemble("68000", "dc.l 1!").is_err());
+}
+
+/// Comment shapes of the Amiga headers that start with a digit or a quote,
+/// next to the multiplications they must not be taken for.
+#[test]
+fn star_comments_that_look_like_operands() {
+    for (line, value) in [
+        ("dc.w A\nA equ $000F  * 4 bit mask", 15),
+        ("dc.w A\nA equ $2\t    * 1<<3", 2),
+        ("dc.w A\nA equ 7  *    \"", 7),
+        ("dc.w 7 * 2", 14),
+        ("dc.w 7  * 2", 14),
+        ("dc.w 7\t*\t2", 14),
+        ("dc.w 7 * 2 + 1", 15),
+        ("dc.w B\nB equ 7 * 2", 14),
+    ] {
+        assert_eq!(assemble("68000", line), Ok(vec![value]), "{line}");
+    }
+    let legend = "nop\nW macro\n dc.w \\1\n endm\n W 5   * 0 = move, 1 = wait\n if 1 * 2 = 2\n dc.w 6\n endc";
+    assert_eq!(assemble("68000", legend), Ok(vec![0x4E71, 5, 6]));
+}
+
+/// An EQU may name symbols defined below it, as `intuition/iobsolete.i`
+/// does; what never gets one value stays an error.
+#[test]
+fn equ_of_a_symbol_defined_below() {
+    for (line, words) in [
+        ("dc.w X\nX equ Y+1\nY equ 5", vec![6]),
+        ("dc.w X\nX equ Y\nY equ Z\nZ equ 5", vec![5]),
+        (
+            "nop\nX equ Y\n ifnd X\n dc.w 1\n endc\nY equ 5\n dc.w X",
+            vec![0x4E71, 5],
+        ),
+        (
+            "nop\nX equ L+2\n bra L\n nop\nL dc.w X",
+            vec![0x4E71, 0x6000, 0x0004, 0x4E71, 0x000A],
+        ),
+    ] {
+        assert_eq!(assemble("68000", line), Ok(words), "{line}");
+    }
+    for line in [
+        "dc.w X\nX equ Y\nY equ X",
+        "dc.w X\nX equ nowhere",
+        "dc.w X\nX equ N\nN set 1",
+        "dc.w X\nX equ Y\nX equ 3\nY equ 1",
+        "nop\nX equ Y\n ds.b X\nY equ 1",
+    ] {
+        assert!(assemble("68000", line).is_err(), "{line}");
+    }
+}
+
+/// A Latin-1 source keeps its bytes.
+#[test]
+fn latin_1_sources_keep_their_bytes() {
+    let source = m68k_asm::directives::decode_source(b"dc.b '\xE4\xF6',\"\xFC\",0 ; \xA9".to_vec());
+    assert_eq!(assemble("68000", &source), Ok(vec![0xE4F6, 0xFC00]));
+    let source = m68k_asm::directives::decode_source(b"dc.w '\xE4'".to_vec());
+    assert_eq!(assemble("68000", &source), Ok(vec![0x00E4]));
+    // UTF-8 stays what it is.
+    assert_eq!(assemble("68000", "dc.b 'ä'"), Ok(vec![0xC3A4]));
+}

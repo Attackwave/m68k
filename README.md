@@ -284,6 +284,15 @@ ASM-One:
 - **`*` as a comment marker** where an operand cannot continue, while
   keeping its meaning as multiply (`WIDTH*HEIGHT`) and as the current PC
   (`BRA *`, `DC.L *+4`).
+  With a space on both sides it multiplies (`WIDTH * 2`), unless a word or
+  other prose follows (`EQU $F  * 4 bit mask`) or it stands in a comment
+  column: a tab or three spaces before it and one space after it.
+- **`!`** between two operands is bitwise OR like `|`, before one it is the
+  complement like `~`; `!=` and `<>` compare, as do `=` and `==`.
+- **`EQU` of a symbol defined further down** (`X EQU Y+1`), unless that is a
+  `SET` symbol. `IF` and `DS` need the value at their line and reject it.
+- **Latin-1 sources** — a file that is not UTF-8 is read byte by byte, and
+  a string in `DC.B` keeps the bytes of the file.
 - **`IFD`/`IFND`/`ENDC`** as spellings of `IFDEF`/`IFNDEF`/`ENDIF`.
 - **Optional macro arguments** — an argument the invocation omits
   substitutes to the empty string, so the usual `IFC '\1',''` idiom works.
@@ -614,6 +623,11 @@ executable under vamos from amitools, which implements LoadSeg() and the
 dos.library calls the program makes on a 68k core; it has to print its
 line. Ignored as well, since vamos must be installed:
 `cargo test -p m68k-cli --test vamos_examples -- --ignored --nocapture`.
+
+Every header of an Amiga NDK is assembled on its own by another ignored
+test (NDK 3.1, 3.5 and 3.2 pass, apart from headers that are incomplete
+themselves; file names have to be lower case):
+`M68K_NDK=<NDK>/Include_I cargo test -p m68k-cli --test ndk_includes -- --ignored --nocapture`.
 
 Golden-vector tests (`crates/m68k-asm/tests/golden_*.rs`) check encoder,
 decoder, float, expression, and token behavior against fixed reference
