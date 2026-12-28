@@ -56,7 +56,10 @@ fn find_star_comment(line: &str) -> Option<usize> {
         //   * a letter or `[`/`_` starts prose — a comment
         //     (`MACRO   * [baseOffset]`, `EQU 0  * for assembler's sake`);
         //   * a digit, `$`, `(`, `%` or an operator continues the
-        //     expression (`A * 2`, `SIZE * $10`);
+        //     expression (`A * 2`, `SIZE * $10`), unless the text after
+        //     it shows prose (see `number_starts_prose`) or the `*` starts
+        //     a comment column (see `in_comment_column`);
+        //   * a quote that never closes is a ditto mark (`*    "`);
         //   * end of line is the PC symbol (`BRA *`).
         //
         // `[` matters specifically because the Amiga headers document
@@ -66,6 +69,13 @@ fn find_star_comment(line: &str) -> Option<usize> {
         let rest = line[i + ch.len_utf8()..].trim_start();
         match rest.chars().next() {
             Some(c) if c.is_alphabetic() || c == '[' || c == '_' => return Some(i),
+            Some(c @ ('"' | '\'')) if !rest[1..].contains(c) => return Some(i),
+            // Set off in a column of its own (`ONE_DOT equ $2<tab>* 1<<1`):
+            // an operator has the same space on both sides.
+            Some(_) if in_comment_column(&line[..i], &line[i + 1..]) => return Some(i),
+            Some(c) if c.is_ascii_digit() && number_starts_prose(rest, &line[..i]) => {
+                return Some(i);
+            }
             _ => {
                 prev = Some(ch);
                 continue;
@@ -73,6 +83,42 @@ fn find_star_comment(line: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether a `*` between `before` and `after` stands in a comment column: a
+/// tab or at least three spaces before it, but one space after it. The value
+/// before it must be complete, or the `*` is the location counter.
+fn in_comment_column(before: &str, after: &str) -> bool {
+    let value = before.trim_end();
+    let gap = &before[value.len()..];
+    let operand_field = value.split_whitespace().count() > 2;
+    operand_field
+        && value.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | ')' | '"' | '\''))
+        && (gap.contains('\t') || gap.len() >= 3)
+        && after.starts_with(' ')
+        && !after[1..].starts_with(char::is_whitespace)
+}
+
+/// Whether `rest`, the text after a ` * `, is prose although it starts with
+/// a digit. The Amiga headers have both shapes this tells from `A * 2`:
+///
+/// * a word directly after the number (`EQU $000F  * 4 bit mask`): no
+///   expression has two terms in a row;
+/// * a legend (`WORD ci_OpCode  * 0 = move, 1 = wait`), but only in a macro
+///   call: `IF A * 2 = B` compares.
+fn number_starts_prose(rest: &str, before: &str) -> bool {
+    let Some((_, after)) = rest.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let after = after.trim_start();
+    match after.chars().next() {
+        Some(c) if c.is_alphanumeric() => true,
+        Some('=') if !after.starts_with("==") => !before.split_whitespace().take(2).any(|word| {
+            let name = word.split('.').next().unwrap_or(word).to_lowercase();
+            is_mnemonic(&name) || is_directive(&name) || name.starts_with("if")
+        }),
+        _ => false,
+    }
 }
 
 /// Byte offset of the comment that ends `line`, its `;` or `*` included.

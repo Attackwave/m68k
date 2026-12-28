@@ -117,7 +117,7 @@ pub fn compute_unit_diagnostics(
         .file_overlays
         .get(&main)
         .cloned()
-        .map_or_else(|| std::fs::read_to_string(&main), Ok);
+        .map_or_else(|| m68k_asm::directives::read_source_file(&main), Ok);
     let main_text = match main_text {
         Ok(text) => text,
         // Every file is then checked alone, which reports symbols of the

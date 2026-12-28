@@ -23,7 +23,7 @@ use m68k_core::tokens::{
 use crate::directives::{
     SectionManager, asks_defined, handle_align_pass1, handle_align_pass2, handle_equ,
     handle_even_pass1, handle_even_pass2, handle_incbin_pass1, handle_incbin_pass2, handle_section,
-    handle_set, parse_dc_string, resolve_include_path_in, strip_quotes,
+    handle_set, names_symbol, parse_dc_string, printable, resolve_include_path_in, strip_quotes,
 };
 use crate::encoder::{encode_instruction, sign_extended};
 
@@ -42,6 +42,19 @@ pub struct MacroDefinition {
     /// Where each body line was written, as (file, line) numbers.
     pub(crate) written: Vec<(usize, usize)>,
     pub body: Vec<String>,
+}
+
+/// An EQU that names a symbol defined below it.
+#[derive(Debug, Clone)]
+struct ForwardEqu {
+    name: String,
+    expr: String,
+    line_no: usize,
+    /// Location counter and global label at its line.
+    pc: u32,
+    scope: Option<String>,
+    /// What to report if the symbol is defined nowhere.
+    error: AsmError,
 }
 
 /// Entry in the assembler's symbol table.
@@ -2488,6 +2501,8 @@ pub struct Assembler {
     /// these can be routine entries for the stack and flag analyses -- a
     /// constant whose value happens to equal a code address is none.
     address_labels: std::collections::HashSet<String>,
+    /// EQUs that name a symbol defined further down, in source order.
+    forward_equs: Vec<ForwardEqu>,
     /// Routines `RECURSES` declared to re-enter themselves at most this
     /// many times, by entry address.
     recursion: std::collections::HashMap<u32, u32>,
@@ -2633,6 +2648,7 @@ impl Assembler {
             instr_infos: Vec::new(),
             noreturn: std::collections::HashSet::new(),
             address_labels: std::collections::HashSet::new(),
+            forward_equs: Vec::new(),
             recursion: std::collections::HashMap::new(),
             jump_table_lines: std::collections::HashSet::new(),
             conditional_stack: CondStack::default(),
@@ -3123,6 +3139,7 @@ impl Assembler {
     /// and line it was written in (see [`Self::diagnostics`]).
     pub fn locate_diagnostic(&self, d: Diagnostic) -> Diagnostic {
         let mut out = d;
+        out.message = printable(&out.message);
         if !out.filename.is_empty() {
             return out;
         }
@@ -3200,6 +3217,7 @@ impl Assembler {
         self.rs_counter = 0;
         self.line_pcs.clear();
         self.branches.clear();
+        self.forward_equs.clear();
         self.conditional_stack = CondStack::default();
         self.current_global_label = None;
         self.symbols.set_local_scope(None);
@@ -3287,7 +3305,110 @@ impl Assembler {
         if let Some(line) = self.conditional_stack.unclosed() {
             return Err(AsmError::with_line("IF without ENDC", line));
         }
+        self.define_forward_equs()
+    }
+
+    /// Put off an EQU that names a symbol not defined so far: the system
+    /// headers equate old names to ones a later include defines.
+    fn defer_equ(
+        &mut self,
+        label: &Option<String>,
+        args: &[String],
+        line_no: usize,
+        error: AsmError,
+    ) -> Result<(), AsmError> {
+        let (Some(name), Some(expr)) = (label, args.first()) else {
+            return Err(error);
+        };
+        if self.symbols.get_exactly(name).is_some_and(|e| e.defined) {
+            return Err(AsmError::with_line(
+                format!("EQU: symbol '{name}' already defined"),
+                line_no,
+            ));
+        }
+        // `IFD` below this line has to find the name.
+        self.symbols.declare(name, Some(line_no));
+        self.forward_equs.push(ForwardEqu {
+            name: name.clone(),
+            expr: expr.clone(),
+            line_no,
+            pc: self.pc,
+            scope: self.current_global_label.clone(),
+            error,
+        });
         Ok(())
+    }
+
+    /// Define the EQUs put off by [`Self::defer_equ`], now that every other
+    /// symbol is known. Each round settles at least one of a chain, so what
+    /// is left names itself or nothing.
+    fn define_forward_equs(&mut self) -> Result<(), AsmError> {
+        let mut left = self.forward_equs.clone();
+        // A SET symbol has no one value to take from below.
+        if let Some(equ) = left
+            .iter()
+            .find(|equ| names_symbol(&equ.expr, |name| self.symbols.is_set(name)))
+        {
+            return Err(equ.error.clone());
+        }
+        while !left.is_empty() {
+            let before = left.len();
+            let mut waiting = Vec::new();
+            for equ in left {
+                self.symbols.set_local_scope(equ.scope.clone());
+                match evaluate_expr_str(&equ.expr, &self.symbols, equ.pc) {
+                    Ok(value) => {
+                        if self
+                            .symbols
+                            .get_exactly(&equ.name)
+                            .is_some_and(|e| e.defined)
+                        {
+                            return Err(AsmError::with_line(
+                                format!("EQU: symbol '{}' already defined", equ.name),
+                                equ.line_no,
+                            ));
+                        }
+                        self.symbols
+                            .set_constant(&equ.name, value, Some(equ.line_no));
+                    }
+                    Err(e) if e.message.contains("undefined symbol") => waiting.push(equ),
+                    Err(e) => {
+                        return Err(AsmError::with_line(
+                            format!("invalid EQU expression: {}", e.message),
+                            equ.line_no,
+                        ));
+                    }
+                }
+            }
+            if waiting.len() == before {
+                return Err(waiting.swap_remove(0).error);
+            }
+            left = waiting;
+        }
+        Ok(())
+    }
+
+    /// Give the EQUs put off in pass 1 their value for the addresses of
+    /// this round.
+    fn update_forward_equs(&mut self) {
+        // A chain (`A EQU B`, `B EQU C`) settles one link per round.
+        for _ in 0..self.forward_equs.len() {
+            let mut changed = false;
+            for i in 0..self.forward_equs.len() {
+                let equ = self.forward_equs[i].clone();
+                self.symbols.set_local_scope(equ.scope);
+                if let Ok(value) = evaluate_expr_str(&equ.expr, &self.symbols, equ.pc)
+                    && self.symbols.resolve_exact(&equ.name).ok() != Some(value)
+                {
+                    self.symbols
+                        .set_constant(&equ.name, value, Some(equ.line_no));
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// Estimate the byte size of a parsed line (for PC tracking in pass 1).
@@ -3454,7 +3575,13 @@ impl Assembler {
             "equ" => {
                 // EQU defines a symbol with a label: LABEL EQU value
                 // The symbol is defined with the label name, not an instruction
-                handle_equ(label, args, &mut self.symbols, self.pc, line_no).map(|_| 0)
+                match handle_equ(label, args, &mut self.symbols, self.pc, line_no) {
+                    Err(e) if e.message.contains("undefined symbol") => {
+                        self.defer_equ(label, args, line_no, e)
+                    }
+                    result => result.map(|_| ()),
+                }?;
+                Ok(0)
             }
             "set" => {
                 // SET is like EQU but allows redefinition
@@ -4101,6 +4228,15 @@ impl Assembler {
                     && (name == "equ" || name == "set")
                 {
                     self.live_symbols.insert(label.clone());
+                    // One that names a symbol further down keeps its value
+                    // until the walk has given that symbol its address.
+                    if let Ok(i) = self
+                        .forward_equs
+                        .binary_search_by_key(&line.line_no, |equ| equ.line_no)
+                    {
+                        self.forward_equs[i].pc = self.pc;
+                        continue;
+                    }
                     if let Some(expr) = args.first()
                         && let Ok(value) = evaluate_expr_str(expr, &self.symbols, self.pc)
                     {
@@ -4118,6 +4254,7 @@ impl Assembler {
                 }
             }
         }
+        self.update_forward_equs();
     }
 
     /// Estimate line size considering current branch relaxation state.

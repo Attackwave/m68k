@@ -8,7 +8,7 @@ use clap::{Parser, ValueEnum};
 use m68k_asm::amiga_hunk_writer::{LineOf, generate_relocatable_hunk_exe};
 use m68k_asm::assembler::{AssembledInstruction, Assembler};
 use m68k_asm::atari_prg_writer::generate_prg;
-use m68k_asm::directives::SectionKind;
+use m68k_asm::directives::{SectionKind, decode_source};
 use m68k_asm::ieee695::generate_ieee695_sections;
 use m68k_asm::output::{
     MAX_IMAGE_SIZE, MEGADRIVE_CHECKSUM_OFFSET, OutputFormat, apply_megadrive_checksum,
@@ -633,13 +633,14 @@ fn run(args: Args) -> Result<(), String> {
 
     // Read source file (or stdin for `-`)
     let source = if reading_stdin {
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         std::io::stdin()
-            .read_to_string(&mut buf)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("{}: cannot read: {}", input_name, e))?;
-        buf
+        decode_source(buf)
     } else {
-        fs::read_to_string(&args.input)
+        fs::read(&args.input)
+            .map(decode_source)
             .map_err(|e| format!("{}: cannot read: {}", input_name, e))?
     };
 
